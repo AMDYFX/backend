@@ -47,7 +47,7 @@
   "license": "MIT",
   "dependencies": {
     "@opentelemetry/api": "^1.10.0",
-    "@opentelemetry/exporter-trace-otlp-http": "^0.301.2",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
     "@opentelemetry/instrumentation-express": "^0.74.1",
     "@opentelemetry/instrumentation-http": "^0.302.0",
     "@opentelemetry/instrumentation-undici": "^0.35.1",
