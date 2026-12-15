@@ -4,7 +4,7 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 --> statement-breakpoint
 ALTER TABLE resources ADD COLUMN IF NOT EXISTS scan_status resource_scan_status NOT NULL DEFAULT 'pending',
-  ADD COLUMN IF NOT EXISTS size_bytes integer CHECK (size_bytes >= 0);
+  ADD COLUMN IF NOT EXISTS size_bytes integer CHECK (size_bytes IS NULL OR size_bytes >= 0);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_resources_catalog_filter_sort ON resources(listed, verification_status, created_at);
 --> statement-breakpoint
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS catalog_version (
 );
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS resource_scan_jobs (
- id text PRIMARY KEY, resource_id text NOT NULL UNIQUE REFERENCES resources(id) ON DELETE CASCADE,
+ id text PRIMARY KEY, resource_id text NOT NULL CONSTRAINT resource_scan_jobs_resource_id_unique UNIQUE REFERENCES resources(id) ON DELETE CASCADE,
  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed')),
  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0), last_error text,
  next_attempt_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
