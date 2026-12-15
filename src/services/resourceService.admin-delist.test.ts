@@ -1,4 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+
+const sharedCatalog = vi.hoisted(() => ({ version: 0 }));
+vi.mock("../lib/catalogVersion.js", () => ({
+  getCatalogVersion: async () => sharedCatalog.version,
+  bumpCatalogVersion: async () => ++sharedCatalog.version,
+}));
+vi.mock("./storageQuota.js", () => ({
+  reserveStorageQuota: vi.fn(async (publisherId: string, sizeBytes: number) => ({
+    ok: true, reservation: { publisherId, sizeBytes, quotaBytes: 1000000 },
+  })),
+  finalizeStorageQuota: vi.fn(async () => {}),
+  releaseStorageQuota: vi.fn(async () => {}),
+}));
 import { moderationEvents as moderationEventsTable } from "../db/schema.js";
 
 // Captures the values passed to `.set(...)` on the update chain.

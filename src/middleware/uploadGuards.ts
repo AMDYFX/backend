@@ -47,7 +47,7 @@ const upload = multer({
     },
   }),
   limits: {
-    fileSize: config.MAX_FILE_SIZE_MB * 1024 * 1024,
+    fileSize: (config.MAX_FILE_SIZE_MB ?? 50) * 1024 * 1024,
     fields: MAX_MULTIPART_FIELDS,
     parts: MAX_MULTIPART_PARTS,
     fieldSize: MAX_MULTIPART_FIELD_SIZE,

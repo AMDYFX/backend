@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
+const sharedCatalog = vi.hoisted(() => ({ version: 0 }));
+vi.mock("../lib/catalogVersion.js", () => ({
+  getCatalogVersion: async () => sharedCatalog.version,
+  bumpCatalogVersion: async () => ++sharedCatalog.version,
+}));
+
 // State the db mock serves; tests mutate these before each scenario.
 let currentRows: unknown[] = [];
 let selectCount = 0;
@@ -43,7 +49,8 @@ import {
 // in-process caches, sharing the same (mocked) DB. Used to verify the
 // cross-replica freshness guarantee (#224).
 const instanceA = await import("./resourceService.js");
-const instanceB = await import("./resourceService.js?instance=b");
+vi.resetModules();
+const instanceB = await import("./resourceService.js");
 
 describe("resourceService read cache (#115)", () => {
   beforeEach(() => {

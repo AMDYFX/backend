@@ -44,11 +44,11 @@ const pageCache = createTtlCache<unknown>({
 // every cached entry with the version it was computed under. Readers compare the
 // stamp against the current shared version and discard stale entries, so a
 // remote mutation is observed on the next read rather than after TTL expiry.
-function invalidateReads(resourceId?: string): void {
+async function invalidateReads(resourceId?: string): Promise<void> {
   readCache.delete(CATALOG_KEY);
   pageCache.clear();
   if (resourceId) readCache.delete(metaKey(resourceId));
-  void bumpCatalogVersion().catch(() => {
+  await bumpCatalogVersion().catch(() => {
     // Best-effort: the local clear above still applies; remote replicas fall
     // back to TTL expiry if the shared token can't be updated.
   });
@@ -58,47 +58,25 @@ function invalidateReads(resourceId?: string): void {
 // was computed under; a mismatch means another replica mutated the catalog.
 type VersionedEntry<T> = { version: number; value: T };
 
-function readVersioned<T>(cache: ReturnType<typeof createTtlCache<unknown>>, key: string): T | undefined {
+function readVersioned<T>(cache: ReturnType<typeof createTtlCache<unknown>>, key: string, version: number): T | undefined {
   const entry = cache.get(key) as VersionedEntry<T> | undefined;
   if (entry === undefined) return undefined;
-  if (entry.version !== currentCatalogVersion()) {
+  if (entry.version !== version) {
     cache.delete(key);
     return undefined;
   }
   return entry.value;
 }
 
-function writeVersioned<T>(cache: ReturnType<typeof createTtlCache<unknown>>, key: string, value: T): void {
-  cache.set(key, { version: currentCatalogVersion(), value } satisfies VersionedEntry<T>);
+function writeVersioned<T>(cache: ReturnType<typeof createTtlCache<unknown>>, key: string, value: T, version: number): void {
+  if (!Number.isFinite(version)) return;
+  cache.set(key, { version: version, value } satisfies VersionedEntry<T>);
 }
 
-// Last observed shared version. `getCatalogVersion()` is async, but cache reads
-// are synchronous; we keep the most recently fetched value here and refresh it
-// opportunistically. A stale local copy only delays invalidation by one refresh,
-// never beyond the TTL, so the documented freshness guarantee still holds.
-let observedCatalogVersion = 0;
-let versionRefreshInFlight: Promise<void> | null = null;
-
-function currentCatalogVersion(): number {
-  if (!versionRefreshInFlight) {
-    versionRefreshInFlight = getCatalogVersion()
-      .then((v) => {
-        observedCatalogVersion = v;
-      })
-      .catch(() => {
-        // Keep the last known version on failure.
-      })
-      .finally(() => {
-        versionRefreshInFlight = null;
-      });
-  }
-  return observedCatalogVersion;
-}
-
-/** Force a refresh of the shared catalog version (used by tests). */
+// Capture the token before querying so a racing write cannot stamp stale rows
+// with a newer version. If the token is unavailable, bypass the cache.
 export async function refreshCatalogVersion(): Promise<number> {
-  observedCatalogVersion = await getCatalogVersion();
-  return observedCatalogVersion;
+  return getCatalogVersion({ force: true });
 }
 
 /** Admin moderation delist (any publisher). Returns null when the id is unknown. */
@@ -128,7 +106,7 @@ export async function adminDelistResource(
   });
   if (!resource) return null;
 
-  invalidateReads(resource.id);
+  await invalidateReads(resource.id);
   return resource;
 }
 
@@ -235,7 +213,7 @@ export async function adminRestoreResource(
   });
 
   if (result.ok) {
-    invalidateReads(result.id);
+    await invalidateReads(result.id);
     void enqueueWebhookEvent(
       // The publisher id is needed for the webhook; fetch it best-effort so a
       // lookup failure never fails the already-committed restoration.
@@ -319,7 +297,7 @@ export async function resolveVerificationReview(
     });
     return { ok: true, id, status: approve ? "verified" : "rejected" };
   });
-  if (result.ok) invalidateReads(id);
+  if (result.ok) await invalidateReads(id);
   return result;
 }
 
@@ -327,123 +305,11 @@ export async function resolveVerificationReview(
 export function __resetCatalogCache(): void {
   readCache.clear();
   pageCache.clear();
-  observedCatalogVersion = 0;
-  versionRefreshInFlight = null;
 }
 
 // ---------------------------------------------------------------------------
-// Per-publisher storage quota (#234)
-//
-// MAX_FILE_SIZE_MB bounds a single upload; this bounds the total retained bytes
-// a publisher may accumulate. Reservations are made atomically in a transaction
-// (row-locked on the publisher) *before* the storage write so concurrent uploads
-// can't overshoot the quota, then finalized (bytes committed) on success or
-// released on failure.
-// ---------------------------------------------------------------------------
-
-export type QuotaReservation = {
-  publisherId: string;
-  sizeBytes: number;
-  quotaBytes: number;
-};
-
-export type QuotaResult =
-  | { ok: true; reservation: QuotaReservation }
-  | { ok: false; error: "quota_exceeded"; usedBytes: number; quotaBytes: number };
-
-/**
- * Atomically reserve `sizeBytes` against a publisher's storage quota. Locks the
- * publisher row so concurrent reservations serialize, checks the retained total
- * plus the new bytes against the quota, and records the reservation. Returns a
- * `quota_exceeded` result (without reserving) when the upload would overshoot.
- */
-export async function reserveStorageQuota(
-  publisherId: string,
-  sizeBytes: number,
-): Promise<QuotaResult> {
-  return db.transaction(async (tx): Promise<QuotaResult> => {
-    // Lock the publisher row for the duration of the check+reserve.
-    const [publisher] = await tx
-      .select({
-        id: publishers.id,
-        storageQuotaBytes: publishers.storageQuotaBytes,
-        storageUsedBytes: publishers.storageUsedBytes,
-        storageReservedBytes: publishers.storageReservedBytes,
-      })
-      .from(publishers)
-      .where(eq(publishers.id, publisherId))
-      .for("update")
-      .limit(1);
-
-    if (!publisher) {
-      // Unknown publisher: treat as zero quota so the caller fails closed.
-      return { ok: false, error: "quota_exceeded", usedBytes: 0, quotaBytes: 0 };
-    }
-
-    const quotaBytes = publisher.storageQuotaBytes;
-    const usedBytes = publisher.storageUsedBytes + publisher.storageReservedBytes;
-    if (usedBytes + sizeBytes > quotaBytes) {
-      return { ok: false, error: "quota_exceeded", usedBytes, quotaBytes };
-    }
-
-    await tx
-      .update(publishers)
-      .set({ storageReservedBytes: publisher.storageReservedBytes + sizeBytes })
-      .where(eq(publishers.id, publisherId));
-
-    return { ok: true, reservation: { publisherId, sizeBytes, quotaBytes } };
-  });
-}
-
-/**
- * Finalize a reservation after a successful storage write: move the reserved
- * bytes into the committed `storageUsedBytes` total.
- */
-export async function finalizeStorageQuota(reservation: QuotaReservation): Promise<void> {
-  await db.transaction(async (tx) => {
-    const [publisher] = await tx
-      .select({
-        storageReservedBytes: publishers.storageReservedBytes,
-        storageUsedBytes: publishers.storageUsedBytes,
-      })
-      .from(publishers)
-      .where(eq(publishers.id, reservation.publisherId))
-      .for("update")
-      .limit(1);
-    if (!publisher) return;
-
-    await tx
-      .update(publishers)
-      .set({
-        storageReservedBytes: Math.max(0, publisher.storageReservedBytes - reservation.sizeBytes),
-        storageUsedBytes: publisher.storageUsedBytes + reservation.sizeBytes,
-      })
-      .where(eq(publishers.id, reservation.publisherId));
-  });
-}
-
-/**
- * Release a reservation without committing it (upload failed or was rolled
- * back). Idempotent-safe: never drops the reserved total below zero.
- */
-export async function releaseStorageQuota(reservation: QuotaReservation): Promise<void> {
-  await db.transaction(async (tx) => {
-    const [publisher] = await tx
-      .select({ storageReservedBytes: publishers.storageReservedBytes })
-      .from(publishers)
-      .where(eq(publishers.id, reservation.publisherId))
-      .for("update")
-      .limit(1);
-    if (!publisher) return;
-
-    await tx
-      .update(publishers)
-      .set({
-        storageReservedBytes: Math.max(0, publisher.storageReservedBytes - reservation.sizeBytes),
-      })
-      .where(eq(publishers.id, reservation.publisherId));
-  });
-}
+export * from "./storageQuota.js";
+import { reserveStorageQuota, finalizeStorageQuota, releaseStorageQuota } from "./storageQuota.js";
 
 export async function createFileResource(data: {
   publisherId: string;
@@ -542,7 +408,7 @@ export async function createFileResource(data: {
     .where(eq(resources.id, resource.id))
     .returning();
 
-  invalidateReads(updated.id);
+  await invalidateReads(updated.id);
 
   // Thumbnail generation is deferred to a worker so the publish request never
   // blocks on `sharp` (issue #89). The worker enforces the pixel limit.
@@ -590,7 +456,7 @@ export async function createLinkResource(data: {
     })
     .returning();
 
-  invalidateReads(resource.id);
+  await invalidateReads(resource.id);
   return resource;
 }
 
@@ -701,12 +567,13 @@ async function queryCatalog() {
 }
 
 async function getCachedCatalogRows(): Promise<Awaited<ReturnType<typeof queryCatalog>>> {
-  const cached = readVersioned<Awaited<ReturnType<typeof queryCatalog>>>(readCache, CATALOG_KEY);
+  const version = await refreshCatalogVersion().catch(() => Number.NaN);
+  const cached = readVersioned<Awaited<ReturnType<typeof queryCatalog>>>(readCache, CATALOG_KEY, version);
   if (cached !== undefined) {
     return cached;
   }
   const rows = await queryCatalog();
-  writeVersioned(readCache, CATALOG_KEY, rows);
+  writeVersioned(readCache, CATALOG_KEY, rows, version);
   return rows;
 }
 
@@ -814,7 +681,8 @@ export async function listCatalog(
   filters?: CatalogListFilters,
 ): Promise<Awaited<ReturnType<typeof queryCatalog>>> {
   const cacheKey = catalogCacheKey("list", filters);
-  const cached = readVersioned<Awaited<ReturnType<typeof queryCatalog>>>(pageCache, cacheKey);
+  const version = await refreshCatalogVersion().catch(() => Number.NaN);
+  const cached = readVersioned<Awaited<ReturnType<typeof queryCatalog>>>(pageCache, cacheKey, version);
   if (cached !== undefined) {
     return cached;
   }
@@ -831,19 +699,20 @@ export async function listCatalog(
     return sorted.slice(offset, offset + limit);
   })();
 
-  writeVersioned(pageCache, cacheKey, result);
+  writeVersioned(pageCache, cacheKey, result, version);
   return result;
 }
 
 /** Total count of listed resources matching `filters`, ignoring limit/offset (#162). */
 export async function countCatalog(filters?: CatalogListFilters): Promise<number> {
   const cacheKey = catalogCacheKey("count", filters);
-  const cached = readVersioned<number>(pageCache, cacheKey);
+  const version = await refreshCatalogVersion().catch(() => Number.NaN);
+  const cached = readVersioned<number>(pageCache, cacheKey, version);
   if (cached !== undefined) return cached;
 
   const rows = await getCachedCatalogRows();
   const total = applyCatalogFilters(rows, filters).length;
-  writeVersioned(pageCache, cacheKey, total);
+  writeVersioned(pageCache, cacheKey, total, version);
   return total;
 }
 
@@ -905,13 +774,14 @@ export function computeResourceEtag(meta: ResourceMeta): string {
 export async function getResourceMeta(
   id: string,
 ): Promise<Awaited<ReturnType<typeof queryResourceMeta>>> {
-  const cached = readVersioned<Awaited<ReturnType<typeof queryResourceMeta>>>(readCache, metaKey(id));
+  const version = await refreshCatalogVersion().catch(() => Number.NaN);
+  const cached = readVersioned<Awaited<ReturnType<typeof queryResourceMeta>>>(readCache, metaKey(id), version);
   if (cached !== undefined) return cached;
 
   const result = await queryResourceMeta(id);
   // Only cache hits; a 404 (null) stays uncached so a freshly created resource
   // becomes visible immediately.
-  if (result) writeVersioned(readCache, metaKey(id), result);
+  if (result) writeVersioned(readCache, metaKey(id), result, version);
   return result;
 }
 
@@ -945,7 +815,7 @@ export async function delistResource(
 
   if (!resource) return null;
 
-  invalidateReads(resource.id);
+  await invalidateReads(resource.id);
 
   void enqueueWebhookEvent(resource.publisherId, "resource.delisted", {
     resourceId: resource.id,

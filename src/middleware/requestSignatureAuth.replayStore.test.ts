@@ -55,8 +55,9 @@ describe("closeSignatureReplayStore", () => {
     const before = await mod.__replayStoreStateForTests();
     expect(before.client).toBe(created[0]);
     expect(before.pruneTimerActive).toBe(true);
-    // node-redis' own (uncancellable) reconnect loop is disabled.
-    expect(created[0].options.socket.reconnectStrategy(0)).toBeInstanceOf(Error);
+    // Retry with bounded backoff, then stop.
+    expect(created[0].options.socket.reconnectStrategy(0)).toBe(200);
+    expect(created[0].options.socket.reconnectStrategy(3)).toBeInstanceOf(Error);
 
     await mod.closeSignatureReplayStore();
 

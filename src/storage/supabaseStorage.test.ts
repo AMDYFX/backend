@@ -24,7 +24,7 @@ vi.mock("../config.js", () => ({
   },
 }));
 
-import { deleteFile, downloadFileRange } from "./supabaseStorage.js";
+import { StorageRangeNotSatisfiableError, deleteFile, downloadFileRange } from "./supabaseStorage.js";
 
 describe("deleteFile", () => {
   beforeEach(() => {
@@ -50,7 +50,7 @@ describe("deleteFile", () => {
 });
 
 function makeBlob(bytes: Uint8Array): Blob {
-  return new Blob([bytes]);
+  return new Blob([new Uint8Array(bytes)]);
 }
 
 describe("downloadFileRange", () => {
@@ -66,33 +66,20 @@ describe("downloadFileRange", () => {
       error: null,
     });
 
-    const result = await downloadFileRange("resource/audio.mp3", {
-      start: 2,
-      end: 5,
-    });
-
-    expect(result.status).toBe(206);
-    expect(result.contentRange).toBe("bytes 2-5/10");
+    const result = await downloadFileRange("resource/audio.mp3", 2, 5);
+    expect([result.start, result.end]).toEqual([2, 5]);
     expect(result.totalSize).toBe(10);
-    expect(Array.from(result.body)).toEqual([2, 3, 4, 5]);
+    expect(Array.from(result.buffer)).toEqual([2, 3, 4, 5]);
   });
 
-  it("returns 416 with Content-Range for an unsatisfiable range", async () => {
+  it("raises the 416 range error for an unsatisfiable range", async () => {
     const content = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     mock.download.mockResolvedValue({
       data: makeBlob(content),
       error: null,
     });
 
-    const result = await downloadFileRange("resource/audio.mp3", {
-      start: 20,
-      end: 30,
-    });
-
-    expect(result.status).toBe(416);
-    expect(result.contentRange).toBe("bytes */10");
-    expect(result.totalSize).toBe(10);
-    expect(result.body.length).toBe(0);
+    await expect(downloadFileRange("resource/audio.mp3", 20, 30)).rejects.toBeInstanceOf(StorageRangeNotSatisfiableError);
   });
 
   it("falls back to slicing when the storage layer ignores the range", async () => {
@@ -104,15 +91,9 @@ describe("downloadFileRange", () => {
       error: null,
     });
 
-    const result = await downloadFileRange(
-      "resource/video.mp4",
-      { start: 3, end: 6 },
-      { nativeRange: false },
-    );
-
-    expect(result.status).toBe(206);
-    expect(result.contentRange).toBe("bytes 3-6/10");
+    const result = await downloadFileRange("resource/video.mp4", 3, 6);
+    expect([result.start, result.end]).toEqual([3, 6]);
     expect(result.totalSize).toBe(10);
-    expect(Array.from(result.body)).toEqual([3, 4, 5, 6]);
+    expect(Array.from(result.buffer)).toEqual([3, 4, 5, 6]);
   });
 });

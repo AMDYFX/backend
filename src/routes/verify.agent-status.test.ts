@@ -117,15 +117,15 @@ vi.mock("../db/client.js", () => ({
       from: (table: unknown) => {
         if (table === VERIFICATIONS_MARKER) {
           // Aggregate query: select({ totalVerifications, originalCount, totalConfidence })
-          if (cols && typeof cols === "object" && "totalVerifications" in cols) {
+          if (cols && typeof cols === "object" && "totalVerifications" in cols && !("model" in cols)) {
             aggregateQueryCount++;
             return { then: (resolve: (rows: unknown[]) => unknown) => resolve([aggregateTotals]) };
           }
           // Model/version breakdown query: select({ model, promptVersion, count }).from(verifications).groupBy(...)
-          if (cols && typeof cols === "object" && "model" in cols && "promptVersion" in cols) {
+          if (cols && typeof cols === "object" && "model" in cols && "promptVersion" in cols && "totalVerifications" in cols) {
             modelBreakdownQueryCount++;
             return {
-              groupBy: () => Promise.resolve(modelBreakdownRows),
+              groupBy: () => Promise.resolve(modelBreakdownRows.map(row => ({ ...row, totalVerifications: row.count }))),
             };
           }
           // Activity query: select({...}).from(verifications).orderBy(...).limit(10)

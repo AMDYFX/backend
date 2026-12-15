@@ -5,7 +5,6 @@ import { hashFileResource, hashLinkResource } from "../utils/crypto.js";
 
 const h = vi.hoisted(() => ({
   checkOriginality: vi.fn(),
-  resourceRows: [] as Array<Record<string, unknown>>,
   paywallHits: vi.fn(),
   insert: vi.fn(),
   update: vi.fn(),
@@ -127,6 +126,7 @@ vi.mock("../services/spendBudgetService.js", () => ({
     }
     return { reservationId: "resv-1" };
   }),
+  claimVerificationGeneration: vi.fn(async () => 1),
   settleVerificationSpend: vi.fn(async () => undefined),
   releaseVerificationSpend: vi.fn(async () => undefined),
 }));
@@ -222,6 +222,8 @@ function approved(confidence = 0.95) {
     isOriginal: true,
     confidence,
     flags: ["Genuine resource"],
+    model: "test-model",
+    promptVersion: "test-v1",
     usage: mockUsage,
     deterministicPassed: true,
   };
@@ -259,20 +261,20 @@ describe("POST /verify-content — AI content verification endpoint", () => {
           h.verificationInsertValues.push(values);
         }
         return {
+          onConflictDoNothing() { return this; },
           returning: vi.fn(() => Promise.resolve([{ id: "v1" }])),
         };
       }),
     }));
     h.update.mockImplementation(() => ({
       set: vi.fn((values: unknown) => {
-        h.setValues(values);
         return {
           where: vi.fn(() => ({
-            returning: vi.fn(() =>
-              Promise.resolve(
-                h.updateReturningRows ?? [{ publisherId: "pub-1", title: "Doc" }],
-              ),
-            ),
+            returning: vi.fn(async () => {
+              const rows = h.updateReturningRows ?? [{ publisherId: "pub-1", title: "Doc" }];
+              if (rows.length) h.setValues(values);
+              return rows;
+            }),
           })),
         };
       }),
@@ -292,6 +294,8 @@ describe("POST /verify-content — AI content verification endpoint", () => {
         isOriginal: true,
         confidence: 0.95,
         flags: ["Genuine resource"],
+        model: "test-model",
+        promptVersion: "test-v1",
         usage: mockUsage,
         deterministicPassed: true,
       });
@@ -532,7 +536,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
 
       // The stale result must not be reported as the current verdict, and the
       // resource row must not be replaced by the older check.
-      expect(res.status).not.toBe(200);
+      expect(res.status).toBe(409);
       expect(h.setValues).not.toHaveBeenCalledWith(
         expect.objectContaining({ verificationStatus: "verified" }),
       );
@@ -601,6 +605,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
       let reserved = 0;
       const costPerCheck = 0.05;
       // Atomic reservation: only succeeds while the budget has room.
+      const previous = vi.mocked(reserveVerificationSpend).getMockImplementation()!;
       vi.mocked(reserveVerificationSpend).mockImplementation(async () => {
         if (reserved + costPerCheck > limitUsd) {
           const { AppError } = await import("../lib/errors.js");
@@ -624,6 +629,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
         ),
       );
 
+      vi.mocked(reserveVerificationSpend).mockImplementation(previous);
       const accepted = responses.filter((r) => r.status === 200).length;
       const rejected = responses.filter((r) => r.status === 429).length;
       expect(accepted).toBe(2);

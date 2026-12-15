@@ -417,14 +417,14 @@ describe('GET /admin/moderation-history (#228)', () => {
     await request(app)
       .get('/admin/moderation-history?limit=9999&page=0')
       .set('X-Admin-Key', 'secret-key');
-    expect(chain1.limitMock).toHaveBeenLastCalledWith(200);
+    expect(chain1.limitMock).toHaveBeenLastCalledWith(201) // one lookahead row;
     expect(chain1.offsetMock).toHaveBeenLastCalledWith(0);
 
     const chain2 = setup([]);
     await request(app)
       .get('/admin/moderation-history?limit=1&page=3')
       .set('X-Admin-Key', 'secret-key');
-    expect(chain2.limitMock).toHaveBeenLastCalledWith(1);
+    expect(chain2.limitMock).toHaveBeenLastCalledWith(2) // one lookahead row;
     expect(chain2.offsetMock).toHaveBeenLastCalledWith(2);
   });
 

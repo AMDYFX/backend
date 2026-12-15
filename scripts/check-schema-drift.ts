@@ -6,6 +6,11 @@ import * as schema from "../src/db/schema.js";
 const tables = [
   schema.publishers,
   schema.resources,
+  schema.resourceScanJobs,
+  schema.storageReservations,
+  schema.catalogVersion,
+  schema.publisherStorageUsage,
+  schema.verificationSpendBudget,
   schema.pendingCleanup,
   schema.verifications,
   schema.payments,
@@ -17,6 +22,7 @@ const tables = [
 ];
 const enums = [
   schema.resourceTypeEnum,
+  schema.resourceScanStatusEnum,
   schema.verificationStatusEnum,
   schema.onchainStatusEnum,
   schema.paymentStatusEnum,
@@ -39,8 +45,10 @@ function canonicalSql(value: string): string {
     .replaceAll('"', "")
     .replace(/\bpublic\./g, "")
     .replace(/\b[a-z_][a-z0-9_]*\./g, "")
-    .replace(/::[a-z]+(?:\s+[a-z]+)?/g, "")
-    .replace(/\bno action\b/g, "")
+    .replace(/::double\s+precision\b/g, "")
+    .replace(/::[a-z_][a-z_0-9]*(?:\[\])?/g, "")
+    .replace(/\bon (delete|update) no action\b/g, "")
+    .replace(/=\s*any\s*\(\s*array\[([^\]]+)\]\s*\)/g, " in ($1)")
     .replace(/\s+/g, "")
     .replace(/[()]/g, "");
 }
@@ -85,7 +93,7 @@ function expectedConstraints(): ExpectedConstraint[] {
         table: tableName,
         name: foreignKey.getName(),
         type: "f",
-        definition: `FOREIGN KEY (${reference.columns.map((column) => column.name).join(", ")}) REFERENCES ${getTableName(reference.foreignTable)} (${reference.foreignColumns.map((column) => column.name).join(", ")})`,
+        definition: `FOREIGN KEY (${reference.columns.map((column) => column.name).join(", ")}) REFERENCES ${getTableName(reference.foreignTable)} (${reference.foreignColumns.map((column) => column.name).join(", ")})${foreignKey.onDelete ? ` ON DELETE ${foreignKey.onDelete}` : ""}${foreignKey.onUpdate ? ` ON UPDATE ${foreignKey.onUpdate}` : ""}`,
       });
     }
 
@@ -135,7 +143,7 @@ function expectedIndexes(): ExpectedIndex[] {
           }
           return column.name;
         }),
-        predicate: null,
+        predicate: index.config.where ? dialect.sqlToQuery(index.config.where).sql : null,
       });
     }
   }

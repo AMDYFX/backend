@@ -103,10 +103,10 @@ function parsePositiveIntParam(value: unknown, name: string, max: number, fallba
     throw new AppError("VALIDATION_ERROR", `Invalid ${name}: expected an integer 1-${max}`);
   }
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+  if (!Number.isSafeInteger(parsed)) {
     throw new AppError("VALIDATION_ERROR", `Invalid ${name}: expected an integer 1-${max}`);
   }
-  return parsed;
+  return Math.max(1, Math.min(parsed, max));
 }
 
 /** Parse a strict non-negative-integer query param; throws VALIDATION_ERROR when invalid. */
@@ -174,7 +174,7 @@ router.post("/admin/restore/:id", adminAuth, async (req, res) => {
     if (result.error === "not_delisted") {
       throw new AppError("CONFLICT", "Resource is not administratively delisted");
     }
-    if (result.error === "ineligible") {
+    if (result.error === "verification_ineligible" || result.error === "chain_state_ineligible") {
       throw new AppError(
         "FORBIDDEN",
         "Resource is not eligible for restoration (verification or chain state does not permit relisting)",
@@ -183,7 +183,7 @@ router.post("/admin/restore/:id", adminAuth, async (req, res) => {
     throw new AppError("CONFLICT", "Resource could not be restored");
   }
   getLogger().warn({ resourceId: id, event: "admin_restore", actor, reason }, "resource restored by admin");
-  res.json({ success: true, id, status: result.status });
+  res.json({ success: true, id, status: "restored" });
 });
 
 function adminActor(req: Request): string {
@@ -283,7 +283,7 @@ router.get("/admin/audit", adminAuth, async (req, res) => {
  * metadata, createdAt) newest first, plus `total` for the filtered set so
  * callers can paginate without a second request.
  */
-router.get("/admin/moderation-events", adminAuth, async (req, res) => {
+router.get(["/admin/moderation-events", "/admin/moderation-history"], adminAuth, async (req, res) => {
   assertQueryKeys(req.query, ["limit", "page", "offset", "resourceId", "actor", "from", "to"]);
   const limit = parsePositiveIntParam(req.query.limit, "limit", 200, 50);
   const page = parsePositiveIntParam(req.query.page, "page", Number.MAX_SAFE_INTEGER, 1);
@@ -302,6 +302,7 @@ router.get("/admin/moderation-events", adminAuth, async (req, res) => {
   if (to !== undefined) conditions.push(lte(moderationEvents.createdAt, to));
   const where = conditions.length > 0 ? and(...conditions) : undefined;
 
+  const history = req.path === "/admin/moderation-history";
   const [entries, [totalRow]] = await Promise.all([
     db
       .select({
@@ -316,17 +317,17 @@ router.get("/admin/moderation-events", adminAuth, async (req, res) => {
       .from(moderationEvents)
       .where(where)
       .orderBy(desc(moderationEvents.createdAt), desc(moderationEvents.id))
-      .limit(limit)
+      .limit(history ? limit + 1 : limit)
       .offset(offset),
-    db.select({ count: count() }).from(moderationEvents).where(where),
+    history ? Promise.resolve([]) : db.select({ count: count() }).from(moderationEvents).where(where),
   ]);
 
   res.json({
     page,
     limit,
     offset,
-    total: Number(totalRow?.count ?? 0),
-    entries,
+    ...history ? { filters: { resourceId, actor, from, to }, hasMore: entries.length > limit } : { total: Number(totalRow?.count ?? 0) },
+    entries: entries.slice(0, limit),
   });
 });
 

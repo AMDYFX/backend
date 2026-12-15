@@ -4,12 +4,8 @@ import type { RoutesConfig } from "@x402/core/server";
 import { and, eq, desc, inArray, isNotNull, isNull, sum, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { resources, verifications, payments } from "../db/schema.js";
-import {
-  checkOriginality,
-  reserveVerificationSpend,
-  releaseVerificationSpend,
-  claimVerificationGeneration,
-} from "../services/verificationService.js";
+import { checkOriginality } from "../services/verificationService.js";
+import { reserveVerificationSpend, releaseVerificationSpend, claimVerificationGeneration } from "../services/spendBudgetService.js";
 import { enqueueWebhookEvent } from "../services/webhookService.js";
 
 import { config } from "../config.js";
@@ -143,20 +139,7 @@ router.post(
     // provider call. The reservation is shared across processes, so concurrent
     // requests cannot collectively exceed the documented daily budget. A
     // rejected request is never charged (the x402 fee only settles on <400).
-    let reservation;
-    try {
-      reservation = await reserveVerificationSpend();
-    } catch (err) {
-      if ((err as Error)?.name === "VerificationBudgetExceededError") {
-        businessEventsTotal.inc({ event: "verification.completed", outcome: "budget_exceeded" });
-        res.setHeader("Retry-After", "3600");
-        throw new AppError("SERVICE_UNAVAILABLE", "Daily verification budget exhausted; retry later", {
-          retryable: true,
-          reason: "budget_exceeded",
-        });
-      }
-      throw err;
-    }
+    const reservation = await reserveVerificationSpend();
 
     // Claim a new verification generation for the resource (#183). The final
     // resource update only applies while this generation is still current, so
@@ -195,8 +178,8 @@ router.post(
       }
       throw err;
     }
+    await releaseVerificationSpend(reservation, { consumed: true, amount: result.usage.estimatedCostUsd });
     if (abort.signal.aborted) {
-      await releaseVerificationSpend(reservation);
       return;
     }
     const { usage } = result;
@@ -231,7 +214,7 @@ router.post(
     // the verification and payment too, instead of leaving a verification or
     // fee recorded with no matching resource state.
     if (resourceId) {
-      const shouldList = result.isOriginal && result.deterministicPassed;
+      const shouldList = result.isOriginal && result.deterministicPassed && !result.needsReview;
       const paymentHeader = req.headers["x-payment"];
       const payer =
         typeof paymentHeader === "string" ? parsePayerFromXPayment(paymentHeader).payer : undefined;
@@ -296,14 +279,13 @@ router.post(
           )
           .returning({ publisherId: resources.publisherId, title: resources.title });
 
+        if (!updated) throw new AppError("CONFLICT", "The verification was superseded or the resource changed");
         return { payment, updated };
       });
 
       // A replayed authorization conflicts on the settlement key: no second row.
       if (payment) recordSettlementOnFinish(res, payment.id);
 
-      // The provider call consumed the reserved budget; settle it as consumed.
-      await releaseVerificationSpend(reservation, { consumed: true });
 
       if (updated && shouldList) {
         void enqueueWebhookEvent(updated.publisherId, "resource.listed", {
@@ -418,6 +400,14 @@ router.get("/agent/status", async (_req, res) => {
   const totalTokens = Number(aggregates?.totalTokens ?? 0);
   const totalEstimatedCost = Number(aggregates?.totalEstimatedCost ?? 0);
 
+  const breakdown = {
+      // Per model/prompt-version breakdown of new verdicts (#185).
+      byModel: byModelVersion.filter(row => row.model && row.promptVersion)
+        .map(row => ({ model: row.model, promptVersion: row.promptVersion, count: Number(row.totalVerifications) })),
+      legacyVerifications: byModelVersion.filter(row => !row.model || !row.promptVersion)
+        .reduce((sum, row) => sum + Number(row.totalVerifications), 0),
+  };
+
   res.json({
     agent: {
       name: "SynapsVault Verification Agent",
@@ -429,6 +419,7 @@ router.get("/agent/status", async (_req, res) => {
       status: "active",
     },
     stats: {
+      ...breakdown,
       totalVerifications,
       verified,
       rejected,
@@ -441,7 +432,7 @@ router.get("/agent/status", async (_req, res) => {
       totalTokens,
       estimatedCostUsd: totalEstimatedCost.toFixed(6),
       model: config.OPENROUTER_MODEL,
-      // Per model/prompt-version breakdown of new verdicts (#185).
+      ...breakdown,
       byModelVersion: byModelVersion.map((row) => ({
         model: row.model,
         promptVersion: row.promptVersion,
