@@ -279,6 +279,7 @@ router.post(
           )
           .returning({ publisherId: resources.publisherId, title: resources.title });
 
+        if (!updated) throw new AppError("CONFLICT", "The verification was superseded or the resource changed");
         return { payment, updated };
       });
 
@@ -423,6 +424,10 @@ router.get("/agent/status", async (_req, res) => {
       estimatedCostUsd: totalEstimatedCost.toFixed(6),
       model: config.OPENROUTER_MODEL,
       // Per model/prompt-version breakdown of new verdicts (#185).
+      byModel: byModelVersion.filter(row => row.model && row.promptVersion)
+        .map(row => ({ model: row.model, promptVersion: row.promptVersion, count: Number(row.totalVerifications) })),
+      legacyVerifications: byModelVersion.filter(row => !row.model || !row.promptVersion)
+        .reduce((sum, row) => sum + Number(row.totalVerifications), 0),
       byModelVersion: byModelVersion.map((row) => ({
         model: row.model,
         promptVersion: row.promptVersion,

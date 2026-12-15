@@ -23,6 +23,11 @@ vi.mock("../config.js", () => ({
   },
 }));
 
+vi.mock("../services/spendBudgetService.js", () => ({
+  reserveVerificationSpend: vi.fn(async () => ({ reservationId: "fixture", amount: 1 })),
+  releaseVerificationSpend: vi.fn(async () => undefined),
+  claimVerificationGeneration: vi.fn(),
+}));
 vi.mock("../services/verificationService.js", () => ({
   checkOriginality: h.checkOriginality,
 }));

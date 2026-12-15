@@ -16,6 +16,7 @@ const { PUBLISHERS_MARKER, RESOURCES_MARKER, PAYMENTS_MARKER, WEBHOOK_OUTBOX_MAR
   WEBHOOK_OUTBOX_MARKER: { __table: "webhook_outbox" },
 }));
 
+vi.mock("../storage/supabaseStorage.js", () => ({ uploadFile: vi.fn(), deleteFile: vi.fn() }));
 vi.mock("../db/schema.js", () => ({
   publishers: PUBLISHERS_MARKER,
   resources: RESOURCES_MARKER,

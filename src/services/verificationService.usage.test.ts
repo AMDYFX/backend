@@ -211,12 +211,14 @@ describe("checkOriginality response parsing", () => {
     expect(result.flags.some((f) => f.includes("Suspicious pattern"))).toBe(true);
   });
 
-  it("clamps confidence above 1", async () => {
+  it("holds out-of-range confidence for review", async () => {
     respond('{"is_original":true,"confidence":5,"flags":[]}');
 
     const result = await checkOriginality("x", "text");
 
-    expect(result.confidence).toBe(1);
+    expect(result.confidence).toBe(0);
+    expect(result.needsReview).toBe(true);
+    expect(result.isOriginal).toBe(false);
   });
 
   it("clamps negative confidence to 0", async () => {

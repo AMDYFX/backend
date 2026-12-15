@@ -222,6 +222,8 @@ function approved(confidence = 0.95) {
     isOriginal: true,
     confidence,
     flags: ["Genuine resource"],
+    model: "test-model",
+    promptVersion: "test-v1",
     usage: mockUsage,
     deterministicPassed: true,
   };
@@ -266,14 +268,13 @@ describe("POST /verify-content — AI content verification endpoint", () => {
     }));
     h.update.mockImplementation(() => ({
       set: vi.fn((values: unknown) => {
-        h.setValues(values);
         return {
           where: vi.fn(() => ({
-            returning: vi.fn(() =>
-              Promise.resolve(
-                h.updateReturningRows ?? [{ publisherId: "pub-1", title: "Doc" }],
-              ),
-            ),
+            returning: vi.fn(async () => {
+              const rows = h.updateReturningRows ?? [{ publisherId: "pub-1", title: "Doc" }];
+              if (rows.length) h.setValues(values);
+              return rows;
+            }),
           })),
         };
       }),
@@ -533,7 +534,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
 
       // The stale result must not be reported as the current verdict, and the
       // resource row must not be replaced by the older check.
-      expect(res.status).not.toBe(200);
+      expect(res.status).toBe(409);
       expect(h.setValues).not.toHaveBeenCalledWith(
         expect.objectContaining({ verificationStatus: "verified" }),
       );

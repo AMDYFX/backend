@@ -551,8 +551,12 @@ export const openApiSpec = {
     },
   },
   paths: {
+    "/admin/moderation-history": {
+      get: { operationId: "listModerationHistory", summary: "Read filtered moderation history", responses: { "200": { description: "Paginated history and filter details" } } },
+    },
     "/admin/payments/exceptions": {
       "get": {
+        "operationId": "listPaymentExceptions",
         "summary": "List payment settlement and delivery exceptions",
         "responses": {
           "2XX": {
@@ -566,6 +570,7 @@ export const openApiSpec = {
     },
     "/ops/workers": {
       "get": {
+        "operationId": "getWorkerHealth",
         "summary": "Inspect worker health",
         "responses": {
           "2XX": {
@@ -579,6 +584,7 @@ export const openApiSpec = {
     },
     "/payments/{id}/recover": {
       "get": {
+        "operationId": "recoverPayment",
         "summary": "Recover delivery for a settled payment",
         "parameters": [
           {
@@ -602,6 +608,7 @@ export const openApiSpec = {
     },
     "/publishers/me/resources/page": {
       "get": {
+        "operationId": "listPublisherResourcesPage",
         "summary": "List a page of the current publisher’s resources",
         "responses": {
           "2XX": {
@@ -615,6 +622,7 @@ export const openApiSpec = {
     },
     "/admin/restore/{id}": {
       "post": {
+        "operationId": "restoreResource",
         "summary": "Restore an eligible administratively delisted resource",
         "parameters": [
           {
@@ -656,6 +664,7 @@ export const openApiSpec = {
     },
     "/publishers/me/webhooks/deliveries/{id}/replay": {
       "post": {
+        "operationId": "replayWebhookDelivery",
         "summary": "Replay a webhook delivery",
         "parameters": [
           {
@@ -679,6 +688,7 @@ export const openApiSpec = {
     },
     "/publishers/me/webhooks/replay/{id}": {
       "post": {
+        "operationId": "replayWebhookById",
         "summary": "Replay a webhook delivery using the alternate path",
         "parameters": [
           {
