@@ -45,6 +45,7 @@ function canonicalSql(value: string): string {
     .replaceAll('"', "")
     .replace(/\bpublic\./g, "")
     .replace(/\b[a-z_][a-z0-9_]*\./g, "")
+    .replace(/::double\s+precision\b/g, "")
     .replace(/::[a-z_][a-z_0-9]*(?:\[\])?/g, "")
     .replace(/\bon (delete|update) no action\b/g, "")
     .replace(/=\s*any\s*\(\s*array\[([^\]]+)\]\s*\)/g, " in ($1)")
