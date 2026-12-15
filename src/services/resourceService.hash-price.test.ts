@@ -92,6 +92,7 @@ describe("resourceService Hashing and Price logic", () => {
         price,
         walletAddress: "GBX402...",
         resourceType: "file",
+        sizeBytes: fileBuffer.byteLength,
         storagePath: null,
         externalUrl: null,
         mimeType: "text/csv",

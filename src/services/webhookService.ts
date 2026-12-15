@@ -155,6 +155,7 @@ export async function deliver(
       }
       const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
       if (attempt >= maxAttempts) {
+        log.error({ event: "webhook_failed", webhookEvent: payload.event, attempts: attempt, error: lastError }, "webhook delivery failed");
         return { delivered: false, attempts: attempt, status: res.status, error: lastError, retryable: true, retryAfterMs };
       }
     } catch (err) {
