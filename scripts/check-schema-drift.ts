@@ -6,6 +6,11 @@ import * as schema from "../src/db/schema.js";
 const tables = [
   schema.publishers,
   schema.resources,
+  schema.resourceScanJobs,
+  schema.storageReservations,
+  schema.catalogVersion,
+  schema.publisherStorageUsage,
+  schema.verificationSpendBudget,
   schema.pendingCleanup,
   schema.verifications,
   schema.payments,
@@ -17,6 +22,7 @@ const tables = [
 ];
 const enums = [
   schema.resourceTypeEnum,
+  schema.resourceScanStatusEnum,
   schema.verificationStatusEnum,
   schema.onchainStatusEnum,
   schema.paymentStatusEnum,
