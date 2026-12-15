@@ -165,11 +165,11 @@ describe("webhookService", () => {
 
     it("gives up after WEBHOOK_MAX_ATTEMPTS and reports the failure", async () => {
       vi.useFakeTimers();
-      fetchMock.mockResolvedValue({ ok: false, status: 503 });
+      fetchMock.mockResolvedValue(new Response(null, { status: 503 }));
 
       const promise = deliver(target, payload);
       await vi.runAllTimersAsync();
-      expect(await promise).toEqual({ delivered: false, attempts: 3, status: 503, error: "HTTP 503" });
+      expect(await promise).toEqual({ delivered: false, attempts: 3, status: 503, retryable: true, error: "HTTP 503" });
       expect(logger.error).toHaveBeenCalled();
     });
 

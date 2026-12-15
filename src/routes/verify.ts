@@ -400,6 +400,14 @@ router.get("/agent/status", async (_req, res) => {
   const totalTokens = Number(aggregates?.totalTokens ?? 0);
   const totalEstimatedCost = Number(aggregates?.totalEstimatedCost ?? 0);
 
+  const breakdown = {
+      // Per model/prompt-version breakdown of new verdicts (#185).
+      byModel: byModelVersion.filter(row => row.model && row.promptVersion)
+        .map(row => ({ model: row.model, promptVersion: row.promptVersion, count: Number(row.totalVerifications) })),
+      legacyVerifications: byModelVersion.filter(row => !row.model || !row.promptVersion)
+        .reduce((sum, row) => sum + Number(row.totalVerifications), 0),
+  };
+
   res.json({
     agent: {
       name: "SynapsVault Verification Agent",
@@ -411,6 +419,7 @@ router.get("/agent/status", async (_req, res) => {
       status: "active",
     },
     stats: {
+      ...breakdown,
       totalVerifications,
       verified,
       rejected,
@@ -423,11 +432,7 @@ router.get("/agent/status", async (_req, res) => {
       totalTokens,
       estimatedCostUsd: totalEstimatedCost.toFixed(6),
       model: config.OPENROUTER_MODEL,
-      // Per model/prompt-version breakdown of new verdicts (#185).
-      byModel: byModelVersion.filter(row => row.model && row.promptVersion)
-        .map(row => ({ model: row.model, promptVersion: row.promptVersion, count: Number(row.totalVerifications) })),
-      legacyVerifications: byModelVersion.filter(row => !row.model || !row.promptVersion)
-        .reduce((sum, row) => sum + Number(row.totalVerifications), 0),
+      ...breakdown,
       byModelVersion: byModelVersion.map((row) => ({
         model: row.model,
         promptVersion: row.promptVersion,

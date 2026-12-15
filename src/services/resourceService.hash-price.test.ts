@@ -1,5 +1,18 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
+const sharedCatalog = vi.hoisted(() => ({ version: 0 }));
+vi.mock("../lib/catalogVersion.js", () => ({
+  getCatalogVersion: async () => sharedCatalog.version,
+  bumpCatalogVersion: async () => ++sharedCatalog.version,
+}));
+vi.mock("./storageQuota.js", () => ({
+  reserveStorageQuota: vi.fn(async (publisherId: string, sizeBytes: number) => ({
+    ok: true, reservation: { publisherId, sizeBytes, quotaBytes: 1000000 },
+  })),
+  finalizeStorageQuota: vi.fn(async () => {}),
+  releaseStorageQuota: vi.fn(async () => {}),
+}));
+
 // Set up mocks for the db client before importing the service
 let insertedValues: any = null;
 let updatedValues: any = null;

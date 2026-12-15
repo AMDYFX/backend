@@ -294,6 +294,8 @@ describe("POST /verify-content — AI content verification endpoint", () => {
         isOriginal: true,
         confidence: 0.95,
         flags: ["Genuine resource"],
+        model: "test-model",
+        promptVersion: "test-v1",
         usage: mockUsage,
         deterministicPassed: true,
       });

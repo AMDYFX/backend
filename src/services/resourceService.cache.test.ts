@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
+const sharedCatalog = vi.hoisted(() => ({ version: 0 }));
+vi.mock("../lib/catalogVersion.js", () => ({
+  getCatalogVersion: async () => sharedCatalog.version,
+  bumpCatalogVersion: async () => ++sharedCatalog.version,
+}));
+
 // State the db mock serves; tests mutate these before each scenario.
 let currentRows: unknown[] = [];
 let selectCount = 0;

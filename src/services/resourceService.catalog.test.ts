@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const sharedCatalog = vi.hoisted(() => ({ version: 0 }));
+vi.mock("../lib/catalogVersion.js", () => ({
+  getCatalogVersion: async () => sharedCatalog.version,
+  bumpCatalogVersion: async () => ++sharedCatalog.version,
+}));
+
 let currentRows: any[] = [];
 let selectCount = 0;
 
