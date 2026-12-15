@@ -20,7 +20,7 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock("../services/registryClient.js", () => ({
-  registryClient: { count: h.registryCount },
+  registryReader: { count: h.registryCount },
   submitSignedTx: h.submitSignedTx,
   validateSignedTx: h.validateSignedTx,
   SignedTxValidationError: h.SignedTxValidationError,

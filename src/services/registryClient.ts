@@ -162,6 +162,13 @@ export async function pollTransactionStatus(
 
 const keypair = Keypair.fromSecret(config.REGISTRY_SECRET_KEY);
 
+// A read-only simulation does not require an active signing account.
+export const registryReader = new Client({
+  contractId: config.REGISTRY_CONTRACT_ID,
+  rpcUrl: config.SOROBAN_RPC_URL,
+  networkPassphrase: NETWORK_PASSPHRASE,
+});
+
 export const registryClient = new Client({
   contractId: config.REGISTRY_CONTRACT_ID,
   rpcUrl: config.SOROBAN_RPC_URL,
@@ -203,7 +210,7 @@ export async function getResourcePage(start: number, limit: number): Promise<Res
  * Total number of resources ever registered on-chain.
  */
 export async function resourceCount(): Promise<number> {
-  const tx = await registryClient.count();
+  const tx = await registryReader.count();
   return Number(tx.result);
 }
 
