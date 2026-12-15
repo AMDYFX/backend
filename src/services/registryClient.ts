@@ -184,7 +184,7 @@ export type { Resource };
  * Returns the parsed Resource (creator, price, metadata) or null if not found.
  */
 export async function getResource(id: string): Promise<Resource | null> {
-  const tx = await registryClient.get({ id });
+  const tx = await registryReader.get({ id });
   const result = tx.result;
   if (result.isErr()) {
     const err = result.unwrapErr();
@@ -198,12 +198,12 @@ export async function getResource(id: string): Promise<Resource | null> {
  * Check whether a resource with the given id is registered on-chain.
  */
 export async function resourceExists(id: string): Promise<boolean> {
-  const tx = await registryClient.exists({ id });
+  const tx = await registryReader.exists({ id });
   return tx.result;
 }
 
 export async function getResourcePage(start: number, limit: number): Promise<Resource[]> {
-  return listResources(registryClient, start, limit);
+  return listResources(registryReader, start, limit);
 }
 
 /**
