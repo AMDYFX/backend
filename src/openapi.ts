@@ -551,6 +551,155 @@ export const openApiSpec = {
     },
   },
   paths: {
+    "/admin/payments/exceptions": {
+      "get": {
+        "summary": "List payment settlement and delivery exceptions",
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
+    "/ops/workers": {
+      "get": {
+        "summary": "Inspect worker health",
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
+    "/payments/{id}/recover": {
+      "get": {
+        "summary": "Recover delivery for a settled payment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
+    "/publishers/me/resources/page": {
+      "get": {
+        "summary": "List a page of the current publisher’s resources",
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
+    "/admin/restore/{id}": {
+      "post": {
+        "summary": "Restore an eligible administratively delisted resource",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
+    "/publishers/me/webhooks/deliveries/{id}/replay": {
+      "post": {
+        "summary": "Replay a webhook delivery",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
+    "/publishers/me/webhooks/replay/{id}": {
+      "post": {
+        "summary": "Replay a webhook delivery using the alternate path",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Request succeeded"
+          },
+          "4XX": {
+            "description": "Invalid request or insufficient access"
+          }
+        }
+      }
+    },
     // ── Health ──────────────────────────────────────────────────────────────
     "/health": {
       get: {

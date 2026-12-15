@@ -38,16 +38,16 @@ function collectRoutes(app: ReturnType<typeof createApp>): RouteEntry[] {
     for (const layer of stack) {
       if (layer.route) {
         // A route layer
-        const routePath = prefix + (layer.route.path === '/' ? '' : layer.route.path);
+        const paths = Array.isArray(layer.route.path) ? layer.route.path : [layer.route.path];
         const methods = Object.keys(layer.route.methods || {});
         for (const method of methods) {
           if (method === '_all') {
             continue;
           }
-          routes.push({
-            method: method.toUpperCase(),
-            path: normalizePath(routePath || '/'),
-          });
+          for (const subpath of paths) {
+            const routePath = prefix + (subpath === '/' ? '' : subpath);
+            routes.push({ method: method.toUpperCase(), path: normalizePath(routePath || '/') });
+          }
         }
       } else if (layer.name === 'router' && layer.handle && layer.handle.stack) {
         // A nested router; derive its mount path from the layer's regexp.

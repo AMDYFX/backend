@@ -35,6 +35,7 @@ function parseExampleKeys(content: string): string[] {
 type EnvSnapshot = Record<string, string | undefined>;
 
 const MANAGED_KEYS = [
+  'VERIFICATION_TIMEOUT_MS',
   'NODE_ENV',
   'PORT',
   'BASE_URL',

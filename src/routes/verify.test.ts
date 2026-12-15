@@ -259,6 +259,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
           h.verificationInsertValues.push(values);
         }
         return {
+          onConflictDoNothing() { return this; },
           returning: vi.fn(() => Promise.resolve([{ id: "v1" }])),
         };
       }),
@@ -601,6 +602,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
       let reserved = 0;
       const costPerCheck = 0.05;
       // Atomic reservation: only succeeds while the budget has room.
+      const previous = vi.mocked(reserveVerificationSpend).getMockImplementation()!;
       vi.mocked(reserveVerificationSpend).mockImplementation(async () => {
         if (reserved + costPerCheck > limitUsd) {
           const { AppError } = await import("../lib/errors.js");
@@ -624,6 +626,7 @@ describe("POST /verify-content — AI content verification endpoint", () => {
         ),
       );
 
+      vi.mocked(reserveVerificationSpend).mockImplementation(previous);
       const accepted = responses.filter((r) => r.status === 200).length;
       const rejected = responses.filter((r) => r.status === 429).length;
       expect(accepted).toBe(2);

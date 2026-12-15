@@ -214,7 +214,7 @@ router.post(
     // the verification and payment too, instead of leaving a verification or
     // fee recorded with no matching resource state.
     if (resourceId) {
-      const shouldList = result.isOriginal && result.deterministicPassed;
+      const shouldList = result.isOriginal && result.deterministicPassed && !result.needsReview;
       const paymentHeader = req.headers["x-payment"];
       const payer =
         typeof paymentHeader === "string" ? parsePayerFromXPayment(paymentHeader).payer : undefined;
