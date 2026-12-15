@@ -92,7 +92,7 @@ function parseDateParam(value: unknown, name: string): Date | undefined {
   if (Number.isNaN(parsed.getTime())) {
     throw new AppError("VALIDATION_ERROR", `Invalid ${name} date`);
   }
-  return Math.max(1, Math.min(parsed, max));
+  return parsed;
 }
 
 /** Parse a strict positive-integer query param; throws VALIDATION_ERROR when invalid. */
@@ -106,7 +106,7 @@ function parsePositiveIntParam(value: unknown, name: string, max: number, fallba
   if (!Number.isSafeInteger(parsed)) {
     throw new AppError("VALIDATION_ERROR", `Invalid ${name}: expected an integer 1-${max}`);
   }
-  return parsed;
+  return Math.max(1, Math.min(parsed, max));
 }
 
 /** Parse a strict non-negative-integer query param; throws VALIDATION_ERROR when invalid. */
