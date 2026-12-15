@@ -5,7 +5,6 @@ import { hashFileResource, hashLinkResource } from "../utils/crypto.js";
 
 const h = vi.hoisted(() => ({
   checkOriginality: vi.fn(),
-  resourceRows: [] as Array<Record<string, unknown>>,
   paywallHits: vi.fn(),
   insert: vi.fn(),
   update: vi.fn(),
@@ -127,6 +126,7 @@ vi.mock("../services/spendBudgetService.js", () => ({
     }
     return { reservationId: "resv-1" };
   }),
+  claimVerificationGeneration: vi.fn(async () => 1),
   settleVerificationSpend: vi.fn(async () => undefined),
   releaseVerificationSpend: vi.fn(async () => undefined),
 }));

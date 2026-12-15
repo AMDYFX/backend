@@ -110,7 +110,7 @@ export async function downloadFileRange(
 
   const { data, error } = await supabase.storage
     .from(bucket)
-    .download(storagePath, {}, { headers: { Range: `bytes=${start}-${end}` } });
+    .download(storagePath);
   if (error) {
     const statusCode = (error as { statusCode?: number | string }).statusCode;
     const isNotFound =
@@ -126,28 +126,7 @@ export async function downloadFileRange(
   const mimeType = data.type || "application/octet-stream";
   const fullBuffer = Buffer.from(await data.arrayBuffer());
 
-  // Determine whether the backend honored the Range header. If it returned a
-  // partial response, the buffer already holds only the requested bytes.
-  const contentRange = data.headers?.get?.("content-range") ?? null;
-  const status = data.headers?.get?.("content-range") ? 206 : data.status;
-
-  if (status === 206 && contentRange) {
-    const match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(contentRange);
-    if (match) {
-      const totalSize = match[3] === "*" ? fullBuffer.length : Number(match[3]);
-      const actualStart = Number(match[1]);
-      const actualEnd = Number(match[2]);
-      return {
-        buffer: fullBuffer,
-        mimeType,
-        totalSize,
-        start: actualStart,
-        end: actualEnd,
-      };
-    }
-  }
-
-  // Backend ignored the Range header and returned the full object; slice it.
+  // The SDK exposes a Blob without HTTP range metadata. Slice its exact bytes.
   const totalSize = fullBuffer.length;
   if (start >= totalSize) {
     throw new StorageRangeNotSatisfiableError(storagePath, totalSize);

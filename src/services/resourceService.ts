@@ -1,7 +1,7 @@
 import { eq, and, desc, asc, isNull, isNotNull } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { db } from "../db/client.js";
-import { resources, publishers, verifications, moderationEvents } from "../db/schema.js";
+import { resources, publishers, publisherStorageUsage, verifications, moderationEvents } from "../db/schema.js";
 import { uploadFile, deleteFile } from "../storage/supabaseStorage.js";
 import { hashFileResource, hashLinkResource } from "../utils/crypto.js";
 import { createTtlCache } from "../lib/ttlCache.js";
@@ -362,34 +362,29 @@ export async function reserveStorageQuota(
   sizeBytes: number,
 ): Promise<QuotaResult> {
   return db.transaction(async (tx): Promise<QuotaResult> => {
-    // Lock the publisher row for the duration of the check+reserve.
-    const [publisher] = await tx
-      .select({
-        id: publishers.id,
-        storageQuotaBytes: publishers.storageQuotaBytes,
-        storageUsedBytes: publishers.storageUsedBytes,
-        storageReservedBytes: publishers.storageReservedBytes,
-      })
-      .from(publishers)
-      .where(eq(publishers.id, publisherId))
-      .for("update")
-      .limit(1);
-
-    if (!publisher) {
+    const [account] = await tx.select({ quota: publishers.storageQuotaBytes })
+      .from(publishers).where(eq(publishers.id, publisherId)).for("update").limit(1);
+    if (!account) {
       // Unknown publisher: treat as zero quota so the caller fails closed.
       return { ok: false, error: "quota_exceeded", usedBytes: 0, quotaBytes: 0 };
     }
 
-    const quotaBytes = publisher.storageQuotaBytes;
+    await tx.insert(publisherStorageUsage).values({ publisherId }).onConflictDoNothing();
+    const [publisher] = await tx.select({
+      storageUsedBytes: publisherStorageUsage.usedBytes,
+      storageReservedBytes: publisherStorageUsage.reservedBytes,
+    }).from(publisherStorageUsage).where(eq(publisherStorageUsage.publisherId, publisherId))
+      .for("update").limit(1);
+    const quotaBytes = account.quota;
     const usedBytes = publisher.storageUsedBytes + publisher.storageReservedBytes;
     if (usedBytes + sizeBytes > quotaBytes) {
       return { ok: false, error: "quota_exceeded", usedBytes, quotaBytes };
     }
 
     await tx
-      .update(publishers)
-      .set({ storageReservedBytes: publisher.storageReservedBytes + sizeBytes })
-      .where(eq(publishers.id, publisherId));
+      .update(publisherStorageUsage)
+      .set({ reservedBytes: publisher.storageReservedBytes + sizeBytes })
+      .where(eq(publisherStorageUsage.publisherId, publisherId));
 
     return { ok: true, reservation: { publisherId, sizeBytes, quotaBytes } };
   });
@@ -403,22 +398,22 @@ export async function finalizeStorageQuota(reservation: QuotaReservation): Promi
   await db.transaction(async (tx) => {
     const [publisher] = await tx
       .select({
-        storageReservedBytes: publishers.storageReservedBytes,
-        storageUsedBytes: publishers.storageUsedBytes,
+        storageReservedBytes: publisherStorageUsage.reservedBytes,
+        storageUsedBytes: publisherStorageUsage.usedBytes,
       })
-      .from(publishers)
-      .where(eq(publishers.id, reservation.publisherId))
+      .from(publisherStorageUsage)
+      .where(eq(publisherStorageUsage.publisherId, reservation.publisherId))
       .for("update")
       .limit(1);
     if (!publisher) return;
 
     await tx
-      .update(publishers)
+      .update(publisherStorageUsage)
       .set({
-        storageReservedBytes: Math.max(0, publisher.storageReservedBytes - reservation.sizeBytes),
-        storageUsedBytes: publisher.storageUsedBytes + reservation.sizeBytes,
+        reservedBytes: Math.max(0, publisher.storageReservedBytes - reservation.sizeBytes),
+        usedBytes: publisher.storageUsedBytes + reservation.sizeBytes,
       })
-      .where(eq(publishers.id, reservation.publisherId));
+      .where(eq(publisherStorageUsage.publisherId, reservation.publisherId));
   });
 }
 
@@ -429,19 +424,19 @@ export async function finalizeStorageQuota(reservation: QuotaReservation): Promi
 export async function releaseStorageQuota(reservation: QuotaReservation): Promise<void> {
   await db.transaction(async (tx) => {
     const [publisher] = await tx
-      .select({ storageReservedBytes: publishers.storageReservedBytes })
-      .from(publishers)
-      .where(eq(publishers.id, reservation.publisherId))
+      .select({ storageReservedBytes: publisherStorageUsage.reservedBytes })
+      .from(publisherStorageUsage)
+      .where(eq(publisherStorageUsage.publisherId, reservation.publisherId))
       .for("update")
       .limit(1);
     if (!publisher) return;
 
     await tx
-      .update(publishers)
+      .update(publisherStorageUsage)
       .set({
-        storageReservedBytes: Math.max(0, publisher.storageReservedBytes - reservation.sizeBytes),
+        reservedBytes: Math.max(0, publisher.storageReservedBytes - reservation.sizeBytes),
       })
-      .where(eq(publishers.id, reservation.publisherId));
+      .where(eq(publisherStorageUsage.publisherId, reservation.publisherId));
   });
 }
 

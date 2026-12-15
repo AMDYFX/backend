@@ -8,7 +8,6 @@ import {
   parseModelVerdict,
   type ReviewResourceType,
 } from "../lib/verificationContract.js";
-import { reserveVerificationSpend, settleVerificationSpend } from "../db/schema.js";
 
 const OpenAIClient = (OpenAI as any).default || OpenAI;
 
@@ -176,20 +175,6 @@ export async function checkOriginality(
 
   const truncated = content.slice(0, 10000);
 
-  // Budget gate (#186): reserve the worst-case spend for this call before any
-  // paid work begins. Concurrent requests share the reservation table, so the
-  // daily limit cannot be exceeded; rejected work releases its reservation.
-  const reservation = await reserveVerificationSpend(
-    estimateCostUsd(10000 / 4, 1024),
-    config.VERIFICATION_DAILY_SPEND_LIMIT_USD,
-  );
-  if (!reservation) {
-    throw new VerificationProviderError(
-      "budget_exceeded",
-      "Daily verification spend limit reached; try again later",
-    );
-  }
-
   // Deterministic pre-check: never let injected instructions influence the
   // outcome. The model still reviews the (delimited) listing, but a match
   // forces the listing into review whatever the model says.
@@ -242,7 +227,6 @@ Respond with JSON only.`,
     ],
   }, { signal });
   } catch (err) {
-    await settleVerificationSpend(reservation, 0);
     if (options.signal?.aborted) throw new VerificationCanceledError();
     if (timeoutSignal.aborted) {
       throw new VerificationProviderError("timeout", "Verification model timed out", { cause: err });
@@ -251,8 +235,6 @@ Respond with JSON only.`,
   }
 
   const usage = toUsage(response.usage);
-  // Consume the actual spend and release the unused reservation (#186).
-  await settleVerificationSpend(reservation, usage.estimatedCostUsd);
 
   const text = response.choices[0]?.message?.content?.trim();
   if (!text) {

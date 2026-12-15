@@ -174,7 +174,7 @@ router.post("/admin/restore/:id", adminAuth, async (req, res) => {
     if (result.error === "not_delisted") {
       throw new AppError("CONFLICT", "Resource is not administratively delisted");
     }
-    if (result.error === "ineligible") {
+    if (result.error === "verification_ineligible" || result.error === "chain_state_ineligible") {
       throw new AppError(
         "FORBIDDEN",
         "Resource is not eligible for restoration (verification or chain state does not permit relisting)",
@@ -183,7 +183,7 @@ router.post("/admin/restore/:id", adminAuth, async (req, res) => {
     throw new AppError("CONFLICT", "Resource could not be restored");
   }
   getLogger().warn({ resourceId: id, event: "admin_restore", actor, reason }, "resource restored by admin");
-  res.json({ success: true, id, status: result.status });
+  res.json({ success: true, id, status: "restored" });
 });
 
 function adminActor(req: Request): string {

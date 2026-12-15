@@ -66,6 +66,7 @@ export const publishers = pgTable(
       .$defaultFn(() => createId()),
     name: text("name").notNull(),
     email: text("email").notNull().unique(),
+    storageQuotaBytes: integer("storage_quota_bytes").notNull().default(2147483647),
     walletAddress: text("wallet_address").notNull(),
     apiKeyHash: text("api_key_hash").notNull(),
     // Per-publisher rate limit in requests per minute. Null means the global
@@ -557,6 +558,7 @@ export const moderationEvents = pgTable(
     reason: text("reason"),
     // Identifier of the actor (admin key digest or "admin" when unset).
     actor: text("actor").notNull(),
+    metadata: jsonb("metadata"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => ({

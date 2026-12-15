@@ -5,6 +5,7 @@ export const webhookEventValues = [
   "resource.purchased",
   "resource.listed",
   "resource.delisted",
+  "resource.restored",
   "payment.received",
 ] as const;
 
@@ -60,6 +61,12 @@ export const webhookFixtures: Record<AllWebhookEvent, WebhookPayloadEnvelope> = 
       title: "Sample Machine Learning Model Weights",
       price: "10.0000000",
     },
+  },
+  "resource.restored": {
+    version: CURRENT_WEBHOOK_VERSION,
+    event: "resource.restored",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    data: { resourceId: "res_abc123" },
   },
   "resource.delisted": {
     version: CURRENT_WEBHOOK_VERSION,

@@ -4,12 +4,8 @@ import type { RoutesConfig } from "@x402/core/server";
 import { and, eq, desc, inArray, isNotNull, isNull, sum, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { resources, verifications, payments } from "../db/schema.js";
-import {
-  checkOriginality,
-  reserveVerificationSpend,
-  releaseVerificationSpend,
-  claimVerificationGeneration,
-} from "../services/verificationService.js";
+import { checkOriginality } from "../services/verificationService.js";
+import { reserveVerificationSpend, releaseVerificationSpend, claimVerificationGeneration } from "../services/spendBudgetService.js";
 import { enqueueWebhookEvent } from "../services/webhookService.js";
 
 import { config } from "../config.js";
@@ -143,20 +139,7 @@ router.post(
     // provider call. The reservation is shared across processes, so concurrent
     // requests cannot collectively exceed the documented daily budget. A
     // rejected request is never charged (the x402 fee only settles on <400).
-    let reservation;
-    try {
-      reservation = await reserveVerificationSpend();
-    } catch (err) {
-      if ((err as Error)?.name === "VerificationBudgetExceededError") {
-        businessEventsTotal.inc({ event: "verification.completed", outcome: "budget_exceeded" });
-        res.setHeader("Retry-After", "3600");
-        throw new AppError("SERVICE_UNAVAILABLE", "Daily verification budget exhausted; retry later", {
-          retryable: true,
-          reason: "budget_exceeded",
-        });
-      }
-      throw err;
-    }
+    const reservation = await reserveVerificationSpend();
 
     // Claim a new verification generation for the resource (#183). The final
     // resource update only applies while this generation is still current, so
@@ -195,8 +178,8 @@ router.post(
       }
       throw err;
     }
+    await releaseVerificationSpend(reservation, { consumed: true, amount: result.usage.estimatedCostUsd });
     if (abort.signal.aborted) {
-      await releaseVerificationSpend(reservation);
       return;
     }
     const { usage } = result;
@@ -302,8 +285,6 @@ router.post(
       // A replayed authorization conflicts on the settlement key: no second row.
       if (payment) recordSettlementOnFinish(res, payment.id);
 
-      // The provider call consumed the reserved budget; settle it as consumed.
-      await releaseVerificationSpend(reservation, { consumed: true });
 
       if (updated && shouldList) {
         void enqueueWebhookEvent(updated.publisherId, "resource.listed", {

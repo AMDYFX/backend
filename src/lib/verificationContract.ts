@@ -59,3 +59,8 @@ export class VerificationCanceledError extends Error {
     this.name = "VerificationCanceledError";
   }
 }
+
+export function parseModelVerdict(input: unknown): VerificationVerdict | null {
+  const result = verificationVerdictSchema.safeParse(input);
+  return result.success ? result.data : null;
+}
