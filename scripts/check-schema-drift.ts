@@ -1,6 +1,9 @@
 import { getTableName, is, SQL } from "drizzle-orm";
 import { getTableConfig, PgDialect, type PgTable } from "drizzle-orm/pg-core";
+import { getTableName, SQL } from "drizzle-orm";
+import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import postgres from "postgres";
+import { pathToFileURL } from "node:url";
 import * as schema from "../src/db/schema.js";
 
 const tables = [
@@ -41,19 +44,57 @@ type ExpectedIndex = {
 
 function canonicalSql(value: string, preserveParentheses = false): string {
   const canonical = value
+export function canonicalSql(value: string): string {
+  const normalized = value
     .toLowerCase()
+    .replace(/'\s*(true|false)\s*'(?=::(?:boolean)\b)/g, "$1")
+    .replace(/\bon\s+delete\s+(no\s+action|restrict|cascade|set\s+null|set\s+default)\b/g, " ")
+    .replace(/\bon\s+update\s+(no\s+action|restrict|cascade|set\s+null|set\s+default)\b/g, " ");
+  const deleteAction = value.toLowerCase().match(
+    /\bon\s+delete\s+(no\s+action|restrict|cascade|set\s+null|set\s+default)\b/,
+  )?.[1];
+  const updateAction = value.toLowerCase().match(
+    /\bon\s+update\s+(no\s+action|restrict|cascade|set\s+null|set\s+default)\b/,
+  )?.[1];
+  const actions = [
+    deleteAction && deleteAction !== "no action" ? ` ondelete${deleteAction.replace(/\s+/g, "")}` : "",
+    updateAction && updateAction !== "no action" ? ` onupdate${updateAction.replace(/\s+/g, "")}` : "",
+  ].join("");
+
+  return normalized
     .replaceAll('"', "")
     .replace(/\bpublic\./g, "")
     .replace(/\b[a-z_][a-z0-9_]*\./g, "")
     .replace(/::double\s+precision\b/g, "")
     .replace(/::[a-z_][a-z_0-9]*(?:\[\])?/g, "")
-    .replace(/\bon (delete|update) no action\b/g, "")
     .replace(/=\s*any\s*\(\s*array\[([^\]]+)\]\s*\)/g, " in ($1)")
     .replace(/\s+/g, "");
   return preserveParentheses ? canonical : canonical.replace(/[()]/g, "");
+    .replace(/\s+/g, "")
+    .replace(/[()]/g, "") + actions.replace(/\s+/g, "");
 }
 
-function expectedConstraints(): ExpectedConstraint[] {
+export function databaseColumnDefault(column: {
+  hasDefault: boolean;
+  default: unknown;
+  defaultFn?: unknown;
+}): string | null {
+  if (!column.hasDefault || column.default === undefined || column.default === null) {
+    return null;
+  }
+  if (column.default instanceof SQL) {
+    return dialect.sqlToQuery(column.default).sql;
+  }
+  if (typeof column.default === "string") {
+    return `'${column.default.replaceAll("'", "''")}'`;
+  }
+  if (typeof column.default === "boolean" || typeof column.default === "number") {
+    return String(column.default);
+  }
+  return null;
+}
+
+export function expectedConstraints(): ExpectedConstraint[] {
   const result: ExpectedConstraint[] = [];
 
   for (const table of tables) {
@@ -89,11 +130,19 @@ function expectedConstraints(): ExpectedConstraint[] {
 
     for (const foreignKey of config.foreignKeys) {
       const reference = foreignKey.reference();
+      const deleteAction =
+        foreignKey.onDelete && foreignKey.onDelete !== "no action"
+          ? foreignKey.onDelete
+          : null;
+      const updateAction =
+        foreignKey.onUpdate && foreignKey.onUpdate !== "no action"
+          ? foreignKey.onUpdate
+          : null;
       result.push({
         table: tableName,
         name: foreignKey.getName(),
         type: "f",
-        definition: `FOREIGN KEY (${reference.columns.map((column) => column.name).join(", ")}) REFERENCES ${getTableName(reference.foreignTable)} (${reference.foreignColumns.map((column) => column.name).join(", ")})${foreignKey.onDelete ? ` ON DELETE ${foreignKey.onDelete}` : ""}${foreignKey.onUpdate ? ` ON UPDATE ${foreignKey.onUpdate}` : ""}`,
+        definition: `FOREIGN KEY (${reference.columns.map((column) => column.name).join(", ")}) REFERENCES ${getTableName(reference.foreignTable)} (${reference.foreignColumns.map((column) => column.name).join(", ")})${deleteAction ? ` ON DELETE ${deleteAction}` : ""}${updateAction ? ` ON UPDATE ${updateAction}` : ""}`,
       });
     }
 
@@ -120,6 +169,7 @@ function indexKey(column: IndexColumnConfig, indexName: string): string {
 }
 
 export function expectedIndexes(sourceTables: readonly PgTable[] = tables): ExpectedIndex[] {
+export function expectedIndexes(): ExpectedIndex[] {
   const result: ExpectedIndex[] = [];
 
   for (const table of sourceTables) {
@@ -178,6 +228,7 @@ export function compareIndexes(expectedIndexes: ExpectedIndex[], actualIndexes: 
 }
 
 function difference<T>(
+export function difference<T>(
   kind: string,
   expected: Map<string, T>,
   actual: Map<string, T>,
@@ -227,13 +278,16 @@ async function main(): Promise<void> {
       column_name: string;
       type: string;
       nullable: boolean;
+      default: string | null;
     }[]>`
       SELECT t.relname AS table_name, a.attname AS column_name,
              format_type(a.atttypid, a.atttypmod) AS type,
-             NOT a.attnotnull AS nullable
+             NOT a.attnotnull AS nullable,
+             pg_get_expr(d.adbin, d.adrelid) AS default
       FROM pg_attribute a
       JOIN pg_class t ON t.oid = a.attrelid
       JOIN pg_namespace n ON n.oid = t.relnamespace
+      LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
       WHERE n.nspname = 'public'
         AND t.relkind = 'r'
         AND t.relname = ANY(${tableNames})
@@ -249,13 +303,21 @@ async function main(): Promise<void> {
           .filter((column) => column.table_name === tableName)
           .map((column) => [
             column.column_name,
-            { type: column.type.toLowerCase(), nullable: column.nullable },
+            {
+              type: column.type.toLowerCase(),
+              nullable: column.nullable,
+              default: column.default,
+            },
           ]),
       );
       const expected = new Map(
         config.columns.map((column) => [
           column.name,
-          { type: column.getSQLType().toLowerCase(), nullable: !column.notNull },
+          {
+            type: column.getSQLType().toLowerCase(),
+            nullable: !column.notNull,
+            default: databaseColumnDefault(column),
+          },
         ]),
       );
       errors.push(
@@ -263,7 +325,8 @@ async function main(): Promise<void> {
           "column",
           expected,
           actual,
-          (column) => `${column.type}${column.nullable ? " nullable" : " not null"}`,
+          (column) =>
+            `${column.type}${column.nullable ? " nullable" : " not null"} default ${canonicalSql(column.default ?? "")}`,
         ).map((error) => `${tableName}: ${error}`),
       );
     }
@@ -367,5 +430,6 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main();
 }
