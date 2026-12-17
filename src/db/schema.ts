@@ -605,6 +605,9 @@ export const webhookOutbox = pgTable(
     // Worker polls for rows where next_attempt_at <= now() and status = 'pending'.
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).defaultNow().notNull(),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    // Terminal failure time (#322). Used for retention so a row that fails
+    // long after creation keeps its full retention window.
+    failedAt: timestamp("failed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => ({
@@ -614,6 +617,8 @@ export const webhookOutbox = pgTable(
     publisherIdIdx: index("idx_webhook_outbox_publisher_id").on(table.publisherId, table.createdAt),
     // Retention cleanup queries terminal rows by status and delivered_at (#157).
     statusDeliveredIdx: index("idx_webhook_outbox_status_delivered").on(table.status, table.deliveredAt),
+    // Retention cleanup queries failed rows by status and failed_at (#322).
+    statusFailedIdx: index("idx_webhook_outbox_status_failed").on(table.status, table.failedAt),
     attemptsNonNegative: check("webhook_outbox_attempts_nonneg", sql`${table.attempts} >= 0`),
     maxAttemptsPositive: check("webhook_outbox_max_attempts_positive", sql`${table.maxAttempts} > 0`),
   }),

@@ -15,12 +15,20 @@ const BATCH_SIZE = 100;
 let handle: ReturnType<typeof setInterval> | null = null;
 let inFlight = false;
 
+export interface ReconcilePendingPaymentsResult {
+  resolved: number;
+  failed: number;
+}
+
 /**
  * Bounded pass over stale pending payments (#191). Transitions use a
  * `status = 'pending'` guard, so reruns and concurrent workers never settle
  * a payment twice.
+ *
+ * Settlement failures are isolated per payment (#328) so one bad row does not
+ * block the rest of the batch; partial completion is reported to the caller.
  */
-export async function reconcilePendingPayments(now = Date.now()): Promise<number> {
+export async function reconcilePendingPayments(now = Date.now()): Promise<ReconcilePendingPaymentsResult> {
   const rows = await db
     .select()
     .from(payments)
@@ -29,27 +37,36 @@ export async function reconcilePendingPayments(now = Date.now()): Promise<number
     .limit(BATCH_SIZE);
 
   let resolved = 0;
+  let failed = 0;
   for (const row of rows) {
-    if (row.settlementTxHash) {
-      // Authoritative evidence of settlement exists.
-      const r = await applySettlement(row.id, {
-        status: "settled",
-        txHash: row.settlementTxHash,
-        network: row.settlementNetwork,
-        failureReason: null,
-      });
-      if (r) resolved++;
-    } else if (row.paidAt.getTime() < now - EXPIRY_MS) {
-      const r = await applySettlement(row.id, {
-        status: "failed",
-        txHash: null,
-        network: null,
-        failureReason: "settlement_unconfirmed",
-      });
-      if (r) resolved++;
+    try {
+      if (row.settlementTxHash) {
+        // Authoritative evidence of settlement exists.
+        const r = await applySettlement(row.id, {
+          status: "settled",
+          txHash: row.settlementTxHash,
+          network: row.settlementNetwork,
+          failureReason: null,
+        });
+        if (r) resolved++;
+      } else if (row.paidAt.getTime() < now - EXPIRY_MS) {
+        const r = await applySettlement(row.id, {
+          status: "failed",
+          txHash: null,
+          network: null,
+          failureReason: "settlement_unconfirmed",
+        });
+        if (r) resolved++;
+      }
+    } catch (err) {
+      failed++;
+      getLogger().error(
+        { event: "payment_reconcile_row_failed", paymentId: row.id, err },
+        "payment reconciliation failed for row",
+      );
     }
   }
-  return resolved;
+  return { resolved, failed };
 }
 
 export function startPaymentReconciliationWorker(): void {
@@ -58,8 +75,21 @@ export function startPaymentReconciliationWorker(): void {
     if (inFlight) return;
     inFlight = true;
     try {
-      const n = await reconcilePendingPayments();
-      if (n > 0) getLogger().info({ event: "payments_reconciled", count: n }, "reconciled pending payments");
+      const result = await reconcilePendingPayments();
+      if (result.resolved > 0) {
+        getLogger().info(
+          { event: "payments_reconciled", count: result.resolved, failed: result.failed },
+          "reconciled pending payments",
+        );
+      }
+      if (result.failed > 0) {
+        getLogger().error(
+          { event: "payment_reconcile_partial_failure", resolved: result.resolved, failed: result.failed },
+          "payment reconciliation completed with row failures",
+        );
+      }
+      // A partial pass still made progress; record it so worker status reflects
+      // forward movement. Only a top-level failure (e.g. DB query) skips this.
       recordWorkerPass("paymentReconciliation");
     } catch (err) {
       getLogger().error({ event: "payment_reconcile_failed", err }, "payment reconciliation failed");

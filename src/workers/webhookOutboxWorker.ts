@@ -43,12 +43,27 @@ export function stopWebhookOutboxWorker(): void {
 async function tick(): Promise<void> {
   if (inFlight) return;
   inFlight = true;
+  const log = getLogger();
+  let deliveryFailed = false;
+  let cleanupFailed = false;
   try {
-    await processPending();
-    await cleanupExpiredOutbox();
-    recordWorkerPass("webhookOutbox");
-  } catch (err) {
-    getLogger().error({ err, event: "webhook_outbox_tick_error" }, "webhook outbox worker tick failed");
+    try {
+      await processPending();
+    } catch (err) {
+      deliveryFailed = true;
+      log.error({ err, event: "webhook_outbox_delivery_phase_failed" }, "webhook outbox delivery phase failed");
+    }
+
+    try {
+      await cleanupExpiredOutbox();
+    } catch (err) {
+      cleanupFailed = true;
+      log.error({ err, event: "webhook_outbox_cleanup_phase_failed" }, "webhook outbox cleanup phase failed");
+    }
+
+    if (!deliveryFailed && !cleanupFailed) {
+      recordWorkerPass("webhookOutbox");
+    }
   } finally {
     inFlight = false;
   }
@@ -100,16 +115,67 @@ async function processRow(row: typeof webhookOutbox.$inferSelect): Promise<void>
     // Publisher has disabled / removed their webhook — mark as failed.
     await db
       .update(webhookOutbox)
-      .set({ status: "failed", lastError: "publisher webhook not configured", attempts: attempt })
+      .set({
+        status: "failed",
+        lastError: "publisher webhook not configured",
+        attempts: attempt,
+        failedAt: new Date(),
+      })
       .where(eq(webhookOutbox.id, row.id));
     return;
   }
 
   const payload = row.payload as WebhookPayload;
-  const deliveryId = row.deliveryId ?? `wh_${crypto.randomUUID().replaceAll("-", "")}`;
-  if (!row.deliveryId) {
-    await db.update(webhookOutbox).set({ deliveryId }).where(eq(webhookOutbox.id, row.id));
+  let deliveryId = row.deliveryId;
+  if (!deliveryId) {
+    const candidate = `wh_${crypto.randomUUID().replaceAll("-", "")}`;
+    // Persist delivery identity before the first outbound request (#324) so a
+    // crash/restart reuses the same ID. If persistence fails, do not send.
+    try {
+      const [claimed] = await db
+        .update(webhookOutbox)
+        .set({ deliveryId: candidate })
+        .where(and(eq(webhookOutbox.id, row.id), isNull(webhookOutbox.deliveryId)))
+        .returning({ deliveryId: webhookOutbox.deliveryId });
+
+      if (claimed?.deliveryId) {
+        deliveryId = claimed.deliveryId;
+      } else {
+        // Lost a race or row changed; reload the persisted ID and reuse it.
+        const [fresh] = await db
+          .select({ deliveryId: webhookOutbox.deliveryId })
+          .from(webhookOutbox)
+          .where(eq(webhookOutbox.id, row.id))
+          .limit(1);
+        if (!fresh?.deliveryId) {
+          log.error(
+            { event: "webhook_outbox_delivery_id_missing", outboxId: row.id },
+            "webhook delivery id missing after persist race; skipping send",
+          );
+          return;
+        }
+        deliveryId = fresh.deliveryId;
+      }
+    } catch (err) {
+      log.error(
+        { err, event: "webhook_outbox_delivery_id_persist_failed", outboxId: row.id },
+        "failed to persist webhook delivery id; skipping send to preserve identity",
+      );
+      return;
+    }
   }
+
+  await processRowWithDeliveryId(row, target, payload, deliveryId, attempt);
+}
+
+async function processRowWithDeliveryId(
+  row: typeof webhookOutbox.$inferSelect,
+  target: { url: string; secret?: string },
+  payload: WebhookPayload,
+  deliveryId: string,
+  attempt: number,
+): Promise<void> {
+  const log = getLogger();
   const result = await deliver(target, payload, { maxAttempts: 1, deliveryId });
 
   if (result.delivered) {
@@ -135,7 +201,12 @@ async function processRow(row: typeof webhookOutbox.$inferSelect): Promise<void>
   if (result.retryable === false || attempt >= maxAttempts) {
     await db
       .update(webhookOutbox)
-      .set({ status: "failed", attempts: attempt, lastError: result.error ?? "unknown error" })
+      .set({
+        status: "failed",
+        attempts: attempt,
+        lastError: result.error ?? "unknown error",
+        failedAt: new Date(),
+      })
       .where(eq(webhookOutbox.id, row.id));
 
     log.error(
@@ -200,6 +271,10 @@ export async function replayWebhookDelivery(
       attempts: 0,
       nextAttemptAt: sql`now()`,
       lastError: null,
+      // Clear terminal timestamps so the row is treated as in-flight again and
+      // a future terminal failure gets a fresh retention window (#322).
+      deliveredAt: null,
+      failedAt: null,
     })
     .where(eq(webhookOutbox.id, outboxId))
     .returning();
@@ -215,6 +290,10 @@ export async function replayWebhookDelivery(
 /**
  * Deletes terminal outbox rows (delivered or failed) after a configurable retention interval (#157).
  * Retains pending rows and returns the number of cleaned rows.
+ *
+ * Failed rows use `failedAt` as the retention anchor (#322) so an old event
+ * that fails today keeps its full retention window. Legacy failed rows without
+ * `failedAt` fall back to `createdAt`.
  */
 export async function cleanupExpiredOutbox(
   options: { retentionDays?: number; batchSize?: number } = {},
@@ -224,16 +303,19 @@ export async function cleanupExpiredOutbox(
   const batchSize = options.batchSize ?? config.WEBHOOK_OUTBOX_CLEANUP_BATCH_SIZE;
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
 
-  // Find terminal rows older than cutoff (retains pending rows)
+  // Find terminal rows older than cutoff (retains pending rows).
   const expired = await db
     .select({ id: webhookOutbox.id })
     .from(webhookOutbox)
     .where(
-      and(
-        inArray(webhookOutbox.status, ["delivered", "failed"]),
-        or(
-          lte(webhookOutbox.deliveredAt, cutoff),
-          and(isNull(webhookOutbox.deliveredAt), lte(webhookOutbox.createdAt, cutoff)),
+      or(
+        and(
+          eq(webhookOutbox.status, "delivered"),
+          or(lte(webhookOutbox.deliveredAt, cutoff), and(isNull(webhookOutbox.deliveredAt), lte(webhookOutbox.createdAt, cutoff))),
+        ),
+        and(
+          eq(webhookOutbox.status, "failed"),
+          or(lte(webhookOutbox.failedAt, cutoff), and(isNull(webhookOutbox.failedAt), lte(webhookOutbox.createdAt, cutoff))),
         ),
       ),
     )

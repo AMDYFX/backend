@@ -43,7 +43,12 @@ vi.mock("../lib/workerStatus.js", () => ({
   recordWorkerPass: vi.fn(),
 }));
 
-import { startWebhookOutboxWorker, stopWebhookOutboxWorker } from "./webhookOutboxWorker.js";
+import {
+  cleanupExpiredOutbox,
+  replayWebhookDelivery,
+  startWebhookOutboxWorker,
+  stopWebhookOutboxWorker,
+} from "./webhookOutboxWorker.js";
 
 const orderByCalls: unknown[][] = [];
 const whereCalls: unknown[][] = [];
@@ -136,6 +141,154 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+
+describe("webhookOutboxWorker failure isolation (#326)", () => {
+  it("keeps cleanup running when delivery phase throws and reports distinct event", async () => {
+    // Delivery select throws (processPending will call select().from()... so make select throw).
+    m.select.mockImplementationOnce(() => { throw new Error("delivery db down"); });
+    // cleanupExpiredOutbox select returns empty.
+    emptyCleanupSelect();
+
+    startWebhookOutboxWorker();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Cleanup still ran (second select) and worker pass was NOT recorded.
+    expect(m.select).toHaveBeenCalledTimes(2);
+    const { recordWorkerPass } = await import("../lib/workerStatus.js");
+    expect(recordWorkerPass).not.toHaveBeenCalled();
+  });
+
+  it("keeps tick alive and reports cleanup failure distinctly when cleanup throws", async () => {
+    // tick 1: delivery ok (no rows), cleanup throws
+    batchSelect([]);
+    m.select.mockImplementationOnce(() => { throw new Error("cleanup db down"); });
+    // tick 2: both succeed
+    batchSelect([]);
+    emptyCleanupSelect();
+
+    startWebhookOutboxWorker();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    const { recordWorkerPass } = await import("../lib/workerStatus.js");
+    // first tick had cleanup failure -> no pass; second tick clean -> pass recorded
+    expect(recordWorkerPass).toHaveBeenCalledTimes(1);
+    expect(recordWorkerPass).toHaveBeenCalledWith("webhookOutbox");
+  });
+});
+
+describe("webhookOutboxWorker delivery identity (#324)", () => {
+  it("persists generated deliveryId before first outbound request and reuses it", async () => {
+    const row = makeRow({ id: "row-1", deliveryId: null });
+    batchSelect([row]);
+    emptyCleanupSelect();
+
+    const events: string[] = [];
+    m.where.mockImplementation(async () => { events.push("where"); return undefined; });
+    m.set.mockImplementation((payload: any) => {
+      if (payload && Object.prototype.hasOwnProperty.call(payload, "deliveryId") && Object.keys(payload).length === 1) {
+        events.push("persist-delivery-id");
+        // simulate returning() chain
+        return { where: () => ({ returning: async () => [{ deliveryId: payload.deliveryId }] }) };
+      }
+      events.push("update:" + (payload?.status ?? "other"));
+      return { where: m.where };
+    });
+    m.update.mockReturnValue({ set: m.set });
+    m.deliver.mockImplementation(async (_t: any, _p: any, opts: any) => {
+      events.push("deliver:" + opts.deliveryId);
+      return { delivered: true };
+    });
+
+    startWebhookOutboxWorker();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(events[0]).toBe("persist-delivery-id");
+    expect(events[1]).toMatch(/^deliver:/);
+    const deliveredId = events[1].split(":")[1];
+    expect(deliveredId).toMatch(/^wh_/);
+    // delivered status update should use same id
+    const deliveredUpdate = m.set.mock.calls.find((c: any[]) => c[0]?.status === "delivered");
+    expect(deliveredUpdate?.[0].deliveryId).toBe(deliveredId);
+  });
+
+  it("does not send when deliveryId persistence fails", async () => {
+    const row = makeRow({ id: "row-2", deliveryId: null });
+    batchSelect([row]);
+    emptyCleanupSelect();
+
+    m.set.mockImplementation((payload: any) => {
+      if (payload && Object.prototype.hasOwnProperty.call(payload, "deliveryId") && Object.keys(payload).length === 1) {
+        return { where: () => ({ returning: async () => { throw new Error("db write failed"); } }) };
+      }
+      return { where: m.where };
+    });
+    m.update.mockReturnValue({ set: m.set });
+
+    startWebhookOutboxWorker();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(m.deliver).not.toHaveBeenCalled();
+  });
+});
+
+describe("webhook outbox retention/failedAt (#322)", () => {
+  it("cleanupExpiredOutbox uses failedAt for failed rows (fallback createdAt) and deliveredAt for delivered", async () => {
+    // capture where arg shape by making select return rows to delete
+    const whereArgs: unknown[] = [];
+    const chain = {
+      from: () => chain,
+      where: (arg: unknown) => { whereArgs.push(arg); return chain; },
+      limit: () => Promise.resolve([{ id: "x" }]),
+    };
+    m.select.mockReturnValueOnce(chain);
+    const delWhere = vi.fn().mockResolvedValue(undefined);
+    m.delete.mockReturnValue({ where: delWhere });
+
+    const deleted = await cleanupExpiredOutbox({ retentionDays: 7, batchSize: 10 });
+    expect(deleted).toBe(1);
+    expect(m.delete).toHaveBeenCalledTimes(1);
+    expect(delWhere).toHaveBeenCalledTimes(1);
+    expect(whereArgs).toHaveLength(1);
+    // sanity: query was built (shape checked indirectly by SQL chunk inspection)
+    const arg = whereArgs[0] as { queryChunks?: Array<{ value?: unknown; name?: string }> };
+    const names = (arg.queryChunks ?? [])
+      .map((c: any) => (c && typeof c === "object" && "name" in c ? String(c.name) : ""))
+      .join(" ");
+    expect(names).toContain("failed_at");
+    expect(names).toContain("delivered_at");
+    expect(names).toContain("created_at");
+  });
+
+  it("replay resets failedAt/deliveredAt and schedules immediate retry", async () => {
+    // select existing failed row
+    const row = makeRow({ id: "row-r", status: "failed" as any });
+    (row as any).failedAt = new Date("2025-01-01T00:00:00Z");
+    (row as any).deliveredAt = null;
+    const selectChain = {
+      from: () => selectChain,
+      where: () => selectChain,
+      limit: () => Promise.resolve([row]),
+    };
+    m.select.mockReturnValueOnce(selectChain);
+
+    const returning = vi.fn().mockResolvedValue([{ ...row, status: "pending", failedAt: null, attempts: 0 }]);
+    const where = vi.fn().mockReturnValue({ returning });
+    const set = vi.fn().mockReturnValue({ where });
+    m.update.mockReturnValueOnce({ set });
+
+    const updated = await replayWebhookDelivery("row-r", "pub-1");
+
+    expect(set).toHaveBeenCalledWith(expect.objectContaining({
+      status: "pending",
+      attempts: 0,
+      lastError: null,
+      deliveredAt: null,
+      failedAt: null,
+    }));
+    expect(updated.status).toBe("pending");
+  });
+});
 describe("webhookOutboxWorker deterministic ordering (#323)", () => {
   it("orders pending due rows by nextAttemptAt asc nulls first, then createdAt, then id", async () => {
     batchSelect([]);
