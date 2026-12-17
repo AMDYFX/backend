@@ -414,11 +414,22 @@ export async function createFileResource(data: {
   // blocks on `sharp` (issue #89). The worker enforces the pixel limit.
   if (data.mimeType.startsWith("image/")) {
     try {
-      await enqueueThumbnailJob({
+      const outcome = await enqueueThumbnailJob({
         resourceId: resource.id,
         fileBuffer: data.fileBuffer,
         filename: data.filename,
       });
+      if (outcome.status === "skipped") {
+        const { getLogger } = await import("../lib/logger.js");
+        getLogger().warn(
+          {
+            event: "thumbnail_enqueue_skipped",
+            resourceId: resource.id,
+            reason: outcome.reason,
+          },
+          "skipping thumbnail generation because the resource no longer exists",
+        );
+      }
     } catch (err) {
       const { getLogger } = await import("../lib/logger.js");
       getLogger().error(

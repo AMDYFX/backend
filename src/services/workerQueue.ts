@@ -5,6 +5,10 @@ import { pendingCleanup, resources } from "../db/schema.js";
 // Durable job queue for background work, backed by Postgres so jobs survive
 // restarts. The retry worker (src/workers/retryPendingWorker.ts) drains both.
 
+export type ThumbnailEnqueueResult =
+  | { status: "queued" }
+  | { status: "skipped"; reason: "resource_missing" };
+
 /**
  * Queue a storage object for deletion after an inline delete failed (#87).
  */
@@ -26,9 +30,14 @@ export async function enqueueThumbnailJob(job: {
   resourceId: string;
   fileBuffer?: Buffer;
   filename?: string;
-}): Promise<void> {
-  await db
+}): Promise<ThumbnailEnqueueResult> {
+  const updated = await db
     .update(resources)
     .set({ thumbnailStatus: "pending" })
-    .where(eq(resources.id, job.resourceId));
+    .where(eq(resources.id, job.resourceId))
+    .returning({ id: resources.id });
+
+  return updated.length > 0
+    ? { status: "queued" }
+    : { status: "skipped", reason: "resource_missing" };
 }
