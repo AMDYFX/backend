@@ -1,3 +1,5 @@
+import { getTableName, is, SQL } from "drizzle-orm";
+import { getTableConfig, PgDialect, type PgTable } from "drizzle-orm/pg-core";
 import { getTableName, SQL } from "drizzle-orm";
 import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import postgres from "postgres";
@@ -36,10 +38,12 @@ type ExpectedIndex = {
   name: string;
   unique: boolean;
   method: string;
-  columns: string[];
+  keys: string[];
   predicate: string | null;
 };
 
+function canonicalSql(value: string, preserveParentheses = false): string {
+  const canonical = value
 export function canonicalSql(value: string): string {
   const normalized = value
     .toLowerCase()
@@ -64,6 +68,8 @@ export function canonicalSql(value: string): string {
     .replace(/::double\s+precision\b/g, "")
     .replace(/::[a-z_][a-z_0-9]*(?:\[\])?/g, "")
     .replace(/=\s*any\s*\(\s*array\[([^\]]+)\]\s*\)/g, " in ($1)")
+    .replace(/\s+/g, "");
+  return preserveParentheses ? canonical : canonical.replace(/[()]/g, "");
     .replace(/\s+/g, "")
     .replace(/[()]/g, "") + actions.replace(/\s+/g, "");
 }
@@ -153,10 +159,20 @@ export function expectedConstraints(): ExpectedConstraint[] {
   return result;
 }
 
+type IndexColumnConfig =
+  ReturnType<typeof getTableConfig>["indexes"][number]["config"]["columns"][number];
+
+function indexKey(column: IndexColumnConfig, indexName: string): string {
+  if ("name" in column && typeof column.name === "string") return column.name;
+  if (is(column, SQL)) return dialect.sqlToQuery(column).sql;
+  throw new Error(`Unsupported index key in schema comparison: ${indexName}`);
+}
+
+export function expectedIndexes(sourceTables: readonly PgTable[] = tables): ExpectedIndex[] {
 export function expectedIndexes(): ExpectedIndex[] {
   const result: ExpectedIndex[] = [];
 
-  for (const table of tables) {
+  for (const table of sourceTables) {
     const config = getTableConfig(table);
     const tableName = getTableName(table);
     const add = (index: ExpectedIndex) => result.push(index);
@@ -169,10 +185,20 @@ export function expectedIndexes(): ExpectedIndex[] {
             : `${tableName}_${column.name}_unique`,
           unique: true,
           method: "btree",
-          columns: [column.name],
+          keys: [column.name],
           predicate: null,
         });
       }
+    }
+
+    for (const constraint of config.uniqueConstraints) {
+      add({
+        name: constraint.name!,
+        unique: true,
+        method: "btree",
+        keys: constraint.columns.map((column) => column.name),
+        predicate: null,
+      });
     }
 
     for (const index of config.indexes) {
@@ -180,12 +206,7 @@ export function expectedIndexes(): ExpectedIndex[] {
         name: index.config.name!,
         unique: index.config.unique ?? false,
         method: index.config.method ?? "btree",
-        columns: index.config.columns.map((column) => {
-          if (!("name" in column) || typeof column.name !== "string") {
-            throw new Error(`Expression indexes are not supported by schema comparison: ${index.config.name}`);
-          }
-          return column.name;
-        }),
+        keys: index.config.columns.map((column) => indexKey(column, index.config.name!)),
         predicate: index.config.where ? dialect.sqlToQuery(index.config.where).sql : null,
       });
     }
@@ -194,6 +215,19 @@ export function expectedIndexes(): ExpectedIndex[] {
   return result;
 }
 
+export function compareIndexes(expectedIndexes: ExpectedIndex[], actualIndexes: ExpectedIndex[]): string[] {
+  return difference(
+    "index",
+    new Map(expectedIndexes.map((item) => [item.name, item])),
+    new Map(actualIndexes.map((item) => [item.name, item])),
+    (item) =>
+      `${item.unique ? "unique " : ""}${item.method}(${item.keys
+        .map((key) => canonicalSql(key, true))
+        .join(",")}) where ${canonicalSql(item.predicate ?? "")}`,
+  );
+}
+
+function difference<T>(
 export function difference<T>(
   kind: string,
   expected: Map<string, T>,
@@ -338,13 +372,14 @@ async function main(): Promise<void> {
       name: string;
       unique: boolean;
       method: string;
-      columns: string[];
+      keys: string[];
       predicate: string | null;
     }[]>`
       SELECT i.relname AS name,
              ix.indisunique AS unique,
              am.amname AS method,
-             array_agg(a.attname ORDER BY k.ordinality) AS columns,
+             array_agg(pg_get_indexdef(ix.indexrelid, k.ordinality::integer, true)
+                        ORDER BY k.ordinality) AS keys,
              pg_get_expr(ix.indpred, ix.indrelid) AS predicate
       FROM pg_index ix
       JOIN pg_class t ON t.oid = ix.indrelid
@@ -352,21 +387,12 @@ async function main(): Promise<void> {
       JOIN pg_class i ON i.oid = ix.indexrelid
       JOIN pg_am am ON am.oid = i.relam
       CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ordinality)
-      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
       WHERE n.nspname = 'public'
         AND t.relname = ANY(${tableNames})
         AND k.ordinality <= ix.indnkeyatts
       GROUP BY i.relname, ix.indisunique, am.amname, ix.indpred, ix.indrelid
     `;
-    errors.push(
-      ...difference(
-        "index",
-        new Map(expectedIndexes().map((item) => [item.name, item])),
-        new Map(actualIndexes.map((item) => [item.name, item])),
-        (item) =>
-          `${item.unique ? "unique " : ""}${item.method}(${item.columns.join(",")}) where ${canonicalSql(item.predicate ?? "")}`,
-      ),
-    );
+    errors.push(...compareIndexes(expectedIndexes(), actualIndexes));
 
     const actualEnums = await client<{ name: string; value: string; sort_order: number }[]>`
       SELECT t.typname AS name, e.enumlabel AS value, e.enumsortorder AS sort_order
@@ -403,6 +429,7 @@ async function main(): Promise<void> {
   }
 }
 
+if (import.meta.url === `file://${process.argv[1]}`) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main();
 }
