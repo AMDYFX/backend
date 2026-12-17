@@ -1,19 +1,68 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import pino, { type Logger } from "pino";
-import { trace } from "@opentelemetry/api";
+import { trace, context as otelContext, type Context } from "@opentelemetry/api";
+import pino, { type Logger, type LoggerOptions } from "pino";
 
-export const rootLogger: Logger = pino({
-  level: process.env.LOG_LEVEL ?? "info",
-  // Stamps the active OTel trace id onto every log line (#307) so logs and
-  // traces can be correlated. A no-op object when tracing isn't enabled —
-  // getActiveSpan() returns undefined and traceId is simply omitted.
-  mixin() {
-    const traceId = trace.getActiveSpan()?.spanContext().traceId;
-    return traceId ? { traceId } : {};
+const VALID_LOG_LEVELS = new Set(["fatal", "error", "warn", "info", "debug", "trace", "silent"]);
+const HEX_TRACE_ID = /^[0-9a-f]{32}$/;
+const ZERO_TRACE_ID = "00000000000000000000000000000000";
+
+function resolveLogLevel(): string {
+  const raw = process.env.LOG_LEVEL?.trim().toLowerCase();
+  if (raw && VALID_LOG_LEVELS.has(raw)) {
+    return raw;
+  }
+  return "info";
+}
+
+function getActiveTraceFields(otelCtx?: Context): { traceId?: string; spanId?: string } {
+  const span = otelCtx ? trace.getSpan(otelCtx) : trace.getActiveSpan();
+  const spanContext = span?.spanContext();
+  if (!spanContext) {
+    return {};
+  }
+
+  const traceId = spanContext.traceId;
+  if (!HEX_TRACE_ID.test(traceId) || traceId === ZERO_TRACE_ID) {
+    return {};
+  }
+
+  return {
+    traceId,
+    ...(spanContext.spanId ? { spanId: spanContext.spanId } : {}),
+  };
+}
+
+const loggerOptions: LoggerOptions = {
+  level: resolveLogLevel(),
+  timestamp: pino.stdTimeFunctions.isoTime,
+  redact: {
+    paths: [
+      "password",
+      "secret",
+      "token",
+      "apiKey",
+      "api_key",
+      "authorization",
+      "*.password",
+      "*.secret",
+      "*.token",
+      "*.apiKey",
+      "*.api_key",
+      "*.authorization",
+    ],
+    censor: "[REDACTED]",
   },
-});
+  // Stamps the active OTel trace id onto every log line (#307) so logs and
+  // traces can be correlated. Returns {} when no valid active span exists
+  // so traceId is omitted rather than stamped with stale or zero values.
+  mixin() {
+    return getActiveTraceFields();
+  },
+};
 
-type RequestContext = {
+export const rootLogger: Logger = pino(loggerOptions);
+
+export type RequestContext = {
   requestId: string;
   log: Logger;
 };
@@ -32,4 +81,8 @@ export function getRequestId(): string | undefined {
 export function runWithRequestContext<T>(requestId: string, fn: () => T): T {
   const log = rootLogger.child({ requestId });
   return requestContext.run({ requestId, log }, fn);
+}
+
+export function runWithTraceContext<T>(otelCtx: Context, fn: () => T): T {
+  return otelContext.with(otelCtx, fn);
 }
