@@ -6,7 +6,7 @@
  * the first attempt, a process crash during retries does not lose the event —
  * the next worker run picks it up where it left off.
  */
-import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { webhookOutbox } from "../db/schema.js";
 import { config } from "../config.js";
@@ -58,15 +58,23 @@ async function processPending(): Promise<void> {
   const log = getLogger();
   const batchSize = config.RETRY_WORKER_BATCH_SIZE;
 
-  // Fetch pending rows whose next_attempt_at has elapsed.
+  // Fetch pending rows whose next_attempt_at has elapsed. NULL next_attempt_at
+  // is treated as immediately eligible and sorted first (due now). Ordering is
+  // deterministic: due time ASC NULLS FIRST, then createdAt, then id as a
+  // stable tie-breaker so equal/overdue timestamps make forward progress.
   const rows = await db
     .select()
     .from(webhookOutbox)
     .where(
       and(
         eq(webhookOutbox.status, "pending"),
-        lte(webhookOutbox.nextAttemptAt, sql`now()`),
+        or(isNull(webhookOutbox.nextAttemptAt), lte(webhookOutbox.nextAttemptAt, sql`now()`)),
       ),
+    )
+    .orderBy(
+      sql`${webhookOutbox.nextAttemptAt} asc nulls first`,
+      asc(webhookOutbox.createdAt),
+      asc(webhookOutbox.id),
     )
     .limit(batchSize);
 
