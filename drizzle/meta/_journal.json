@@ -225,6 +225,13 @@
       "when": 1797200000000,
       "tag": "0028_restore_accounting",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797300000000,
+      "tag": "0029_webhook_outbox_failed_at",
+      "breakpoints": true
     }
   ]
 }
