@@ -14,7 +14,7 @@
  *   - REGISTRY_CONTRACT_ID set to deployed vault registry contract
  */
 
-import { eq, and, ne } from "drizzle-orm";
+import { and, asc, eq, gt } from "drizzle-orm";
 import { db } from "../src/db/client.js";
 import { resources } from "../src/db/schema.js";
 import { contract } from "@stellar/stellar-sdk";
@@ -28,6 +28,64 @@ interface BackfillStats {
   registered: number;
   failed: number;
   errors: Array<{ resourceId: string; error: string }>;
+}
+
+const PAGE_SIZE = 100;
+
+type RegistrationCandidate = {
+  id: string;
+  title: string;
+  price: string;
+  description: string | null;
+  contentHash: string | null;
+  mimeType: string | null;
+};
+
+export async function scanListedResources(
+  onNeedsRegistration: (resource: RegistrationCandidate) => Promise<void>,
+  pageSize = PAGE_SIZE,
+): Promise<Pick<BackfillStats, "totalListed" | "alreadyRegistered" | "needsRegistration">> {
+  if (!Number.isInteger(pageSize) || pageSize < 1) {
+    throw new Error("pageSize must be a positive integer");
+  }
+
+  const stats = { totalListed: 0, alreadyRegistered: 0, needsRegistration: 0 };
+  let cursor: string | undefined;
+
+  while (true) {
+    const rows = await db
+      .select({
+        id: resources.id,
+        title: resources.title,
+        price: resources.price,
+        description: resources.description,
+        contentHash: resources.contentHash,
+        mimeType: resources.mimeType,
+        onchainStatus: resources.onchainStatus,
+      })
+      .from(resources)
+      .where(
+        and(eq(resources.listed, true), ...(cursor ? [gt(resources.id, cursor)] : [])),
+      )
+      .orderBy(asc(resources.id))
+      .limit(pageSize);
+
+    for (const resource of rows) {
+      cursor = resource.id;
+      stats.totalListed++;
+
+      if (resource.onchainStatus === "registered") {
+        stats.alreadyRegistered++;
+      } else {
+        stats.needsRegistration++;
+        await onNeedsRegistration(resource);
+      }
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return stats;
 }
 
 async function main() {
@@ -48,46 +106,18 @@ async function main() {
     errors: [],
   };
 
-  // Find all listed resources
-  const listedResources = await db.select().from(resources).where(eq(resources.listed, true));
-
-  stats.totalListed = listedResources.length;
-  console.log(`Found ${stats.totalListed} listed resources`);
-
-  if (stats.totalListed === 0) {
-    console.log("No listed resources found. Nothing to backfill.");
-    return;
-  }
-
-  // Filter to those not yet registered on-chain
-  const needsRegistration = listedResources.filter((r) => r.onchainStatus !== "registered");
-
-  stats.alreadyRegistered = stats.totalListed - needsRegistration.length;
-  stats.needsRegistration = needsRegistration.length;
-
-  console.log(`Already registered: ${stats.alreadyRegistered}`);
-  console.log(`Needs registration: ${stats.needsRegistration}`);
-  console.log();
-
-  if (stats.needsRegistration === 0) {
-    console.log("All listed resources are already registered on-chain.");
-    return;
-  }
-
   if (isDryRun) {
     console.log("DRY RUN - Resources that would be registered:");
-    for (const resource of needsRegistration) {
-      console.log(`  - ${resource.id}: "${resource.title}" (${resource.price} USDC)`);
-    }
-    console.log();
-    console.log(`Would register ${stats.needsRegistration} resources.`);
-    return;
+  } else {
+    console.log("Registering resources on-chain...");
   }
 
-  // Register each resource on-chain
-  console.log("Registering resources on-chain...");
+  const totals = await scanListedResources(async (resource) => {
+    if (isDryRun) {
+      console.log(`  - ${resource.id}: "${resource.title}" (${resource.price} USDC)`);
+      return;
+    }
 
-  for (const resource of needsRegistration) {
     try {
       console.log(`Registering ${resource.id}: "${resource.title}"`);
 
@@ -134,6 +164,28 @@ async function main() {
         .set({ onchainStatus: "failed" })
         .where(eq(resources.id, resource.id));
     }
+  });
+  Object.assign(stats, totals);
+
+  console.log(`Found ${stats.totalListed} listed resources`);
+  console.log(`Already registered: ${stats.alreadyRegistered}`);
+  console.log(`Needs registration: ${stats.needsRegistration}`);
+  console.log();
+
+  if (stats.totalListed === 0) {
+    console.log("No listed resources found. Nothing to backfill.");
+    return;
+  }
+
+  if (stats.needsRegistration === 0) {
+    console.log("All listed resources are already registered on-chain.");
+    return;
+  }
+
+  if (isDryRun) {
+    console.log();
+    console.log(`Would register ${stats.needsRegistration} resources.`);
+    return;
   }
 
   // Summary
