@@ -96,13 +96,16 @@ vi.mock("../storage/supabaseStorage.js", () => ({
 }));
 
 // Thumbnail worker mock: records calls and lets tests control completion.
-const { thumbnailCalls, thumbnailState } = vi.hoisted(() => ({
+const { thumbnailCalls, thumbnailState, thumbnailWarn } = vi.hoisted(() => ({
   thumbnailCalls: [] as Array<Record<string, unknown>>,
   thumbnailState: {
     resolve: null as null | (() => void),
     reject: null as null | ((err: unknown) => void),
-    promise: null as null | Promise<void>,
+    promise: null as null | Promise<
+      { status: "queued" } | { status: "skipped"; reason: "resource_missing" }
+    >,
   },
+  thumbnailWarn: vi.fn(),
 }));
 
 // The service imports { enqueueStorageCleanup, enqueueThumbnailJob } from './workerQueue.js'
@@ -111,7 +114,7 @@ vi.mock("./workerQueue.js", () => ({
   enqueueThumbnailJob: (input: Record<string, unknown>) => {
     thumbnailCalls.push(input);
     // Return the controlled promise so tests can resolve/reject as needed.
-    return thumbnailState.promise ?? Promise.resolve();
+    return thumbnailState.promise ?? Promise.resolve({ status: "queued" as const });
   },
 }));
 
@@ -127,7 +130,7 @@ vi.mock("../config.js", () => ({
 }));
 
 vi.mock("../lib/logger.js", () => ({
-  getLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+  getLogger: () => ({ info: vi.fn(), warn: thumbnailWarn, error: vi.fn(), debug: vi.fn() }),
   rootLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
@@ -220,6 +223,7 @@ describe("createFileResource", () => {
     thumbnailState.resolve = null;
     thumbnailState.reject = null;
     thumbnailState.promise = null;
+    thumbnailWarn.mockClear();
     uploadFileMock.mockReset();
     deleteFileMock.mockReset();
   });
@@ -243,13 +247,35 @@ describe("createFileResource", () => {
     returnedRows.rows = [resource];
     uploadFileMock.mockResolvedValue("path/cover.png");
     // Thumbnail job resolves immediately.
-    thumbnailState.promise = Promise.resolve();
+    thumbnailState.promise = Promise.resolve({ status: "queued" as const });
 
     const result = await createFileResource(validInput);
 
     expect(result).toEqual(resource);
     // enqueueThumbnailJob was called for the image resource.
     expect(thumbnailCalls).toHaveLength(1);
+  });
+
+  it("reports a skipped thumbnail enqueue when the resource no longer exists", async () => {
+    const resource = { id: "res-1", storagePath: "path/cover.png", mimeType: "image/png" };
+    insertedRows.rows = [resource];
+    returnedRows.rows = [resource];
+    uploadFileMock.mockResolvedValue("path/cover.png");
+    thumbnailState.promise = Promise.resolve({
+      status: "skipped",
+      reason: "resource_missing",
+    } as const);
+
+    await createFileResource(validInput);
+
+    expect(thumbnailWarn).toHaveBeenCalledWith(
+      {
+        event: "thumbnail_enqueue_skipped",
+        resourceId: "res-1",
+        reason: "resource_missing",
+      },
+      "skipping thumbnail generation because the resource no longer exists",
+    );
   });
 
   it("rejects oversized images via the pixel limit in the worker", async () => {
