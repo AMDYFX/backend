@@ -120,41 +120,169 @@ export function validateSignedTx(signedXdr: string, expected: ExpectedSignedTx):
 
 export type TransactionStatus = "SUCCESS" | "FAILED" | "PENDING";
 
+function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+
+  const rpcError = error as { code?: unknown; message?: unknown };
+  if (typeof rpcError.code === "number" && rpcError.code === -32004) return true;
+
+  const text = [
+    typeof rpcError.code === "string" ? rpcError.code : "",
+    typeof rpcError.message === "string" ? rpcError.message : "",
+  ].join(" ");
+  return /\bNOT[_ -]?FOUND\b|transaction (?:was )?not found/i.test(text);
+}
+
+function isPermanentRpcError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if (isNotFoundError(error)) return false;
+
+  const rpcError = error as { code?: unknown; message?: unknown };
+  if (typeof rpcError.code === "number") {
+    // JSON-RPC parse/request/method/params failures are client/protocol errors,
+    // while server/internal and server-specific errors may be transient.
+    if ([-32700, -32600, -32601, -32602].includes(rpcError.code)) return true;
+  }
+
+  const message = typeof rpcError.message === "string" ? rpcError.message : "";
+  return /\b(?:invalid request|invalid params?|method not found|parse error)\b/i.test(message);
+}
+
 /**
  * Poll Soroban RPC getTransaction until the transaction reaches a terminal
  * state or the attempt budget is exhausted. Returns PENDING on timeout.
+ *
+ * Each RPC attempt has a bounded deadline covering both response headers and
+ * JSON body consumption. A timed-out attempt is transient and consumes one
+ * attempt; exhaustion returns PENDING because transaction confirmation remains
+ * unknown.
  */
 export async function pollTransactionStatus(
   txHash: string,
-  opts: { maxAttempts: number; intervalMs: number },
+  opts: {
+    maxAttempts: number;
+    intervalMs: number;
+    timeoutMs?: number;
+    requestTimeoutMs?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<{ status: TransactionStatus; txHash: string }> {
   const server = registryClient.options.rpcUrl;
+  const timeoutMs = opts.timeoutMs ?? opts.requestTimeoutMs ?? config.REQUEST_TIMEOUT_MS;
 
   for (let attempt = 0; attempt < opts.maxAttempts; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, opts.intervalMs));
-
-    const statusResponse = await fetch(server, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getTransaction",
-        params: { hash: txHash },
-      }),
-    });
-
-    const statusResult = await statusResponse.json();
-
-    if (statusResult.error) {
-      // Transaction not found yet, continue polling.
-      continue;
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new DOMException("Transaction polling was aborted", "AbortError");
     }
 
-    const status = statusResult.result?.status;
-    if (status === "SUCCESS") return { status: "SUCCESS", txHash };
-    if (status === "FAILED") return { status: "FAILED", txHash };
-    // NOT_FOUND / PENDING: continue polling.
+    await new Promise<void>((resolve, reject) => {
+      let delayTimer: ReturnType<typeof setTimeout>;
+      const onAbort = () => {
+        clearTimeout(delayTimer);
+        reject(
+          opts.signal?.reason instanceof Error
+            ? opts.signal.reason
+            : new DOMException("Transaction polling was aborted", "AbortError"),
+        );
+      };
+      const onDelayComplete = () => {
+        opts.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      delayTimer = setTimeout(onDelayComplete, opts.intervalMs);
+    });
+
+    const controller = new AbortController();
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const onExternalAbort = () => {
+      controller.abort(
+        opts.signal?.reason instanceof Error
+          ? opts.signal.reason
+          : new DOMException("Transaction polling was aborted", "AbortError"),
+      );
+    };
+    opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      if (opts.signal?.aborted) onExternalAbort();
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(
+            new DOMException("Transaction status request timed out", "TimeoutError"),
+          );
+          reject(new Error(`Transaction status request timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+
+      const statusResultPromise = (async () => {
+        const statusResponse = await fetch(server, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "getTransaction",
+            params: { hash: txHash },
+          }),
+          signal: controller.signal,
+        });
+
+        if (
+          statusResponse.ok === false &&
+          [400, 401, 403, 404, 405, 422].includes(statusResponse.status)
+        ) {
+          return { permanentHttpFailure: true };
+        }
+
+        return {
+          permanentHttpFailure: false,
+          statusResult: await statusResponse.json(),
+        };
+      })();
+
+      const outcome = await Promise.race([statusResultPromise, timeoutPromise]);
+      if (outcome.permanentHttpFailure) {
+        return { status: "FAILED", txHash };
+      }
+
+      const statusResult = outcome.statusResult;
+      if (statusResult.error) {
+        if (isPermanentRpcError(statusResult.error)) {
+          return { status: "FAILED", txHash };
+        }
+        // NOT_FOUND, internal, server, and unknown transient errors continue polling.
+        continue;
+      }
+
+      const status = statusResult.result?.status;
+      if (status === "SUCCESS") return { status: "SUCCESS", txHash };
+      if (status === "FAILED") return { status: "FAILED", txHash };
+      // NOT_FOUND / PENDING: continue polling.
+    } catch (error) {
+      if (opts.signal?.aborted) {
+        throw opts.signal.reason instanceof Error
+          ? opts.signal.reason
+          : new DOMException("Transaction polling was aborted", "AbortError");
+      }
+      if (timedOut) {
+        // Timeout is transient; consume this attempt.
+        continue;
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        throw error;
+      }
+      // RPC, timeout, and response parsing failures are transient; consume this attempt.
+      continue;
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   return { status: "PENDING", txHash };
@@ -330,12 +458,24 @@ export type SubmitSignedTxResult =
 export async function submitSignedTx(
   signedXdr: string,
   expected: ExpectedSignedTx,
-  opts: { maxAttempts?: number; intervalMs?: number } = {},
+  opts: {
+    maxAttempts?: number;
+    intervalMs?: number;
+    timeoutMs?: number;
+    requestTimeoutMs?: number;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<SubmitSignedTxResult> {
   // Validate before broadcasting; throws SignedTxValidationError on mismatch.
   validateSignedTx(signedXdr, expected);
 
   try {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new DOMException("Signed transaction submission was aborted", "AbortError");
+    }
+
     const server = registryClient.options.rpcUrl;
     const response = await fetch(server, {
       method: "POST",
@@ -350,6 +490,7 @@ export async function submitSignedTx(
           transaction: signedXdr,
         },
       }),
+      signal: opts.signal,
     });
 
     const result = await response.json();
@@ -372,6 +513,9 @@ export async function submitSignedTx(
     const { status } = await pollTransactionStatus(txHash, {
       maxAttempts: opts.maxAttempts ?? 3,
       intervalMs: opts.intervalMs ?? 1000,
+      timeoutMs: opts.timeoutMs,
+      requestTimeoutMs: opts.requestTimeoutMs,
+      signal: opts.signal,
     });
 
     if (status === "SUCCESS") {
@@ -397,6 +541,14 @@ export async function submitSignedTx(
     );
     return { state: "pending", txHash };
   } catch (error) {
+    if (
+      opts.signal?.aborted ||
+      (error instanceof Error && error.name === "AbortError")
+    ) {
+      throw error instanceof Error
+        ? error
+        : new DOMException("Signed transaction submission was aborted", "AbortError");
+    }
     getLogger().error(
       { event: "onchain_submit", phase: "error", err: error },
       "signed transaction submit failed",

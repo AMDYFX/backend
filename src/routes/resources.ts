@@ -786,7 +786,9 @@ router.post(
         // A mismatch throws; the catch below marks the resource failed.
         assertSignedTx(signedXdr, expected);
 
-        const result = await submitSignedTx(signedXdr, expected);
+        const result = await submitSignedTx(signedXdr, expected, {
+          signal: getRequestSignal(res),
+        });
 
         if (result.state === "confirmed") {
           getLogger().info(
@@ -913,6 +915,15 @@ router.post(
         });
       }
     } catch (err: any) {
+      if (
+        getRequestSignal(res)?.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        // Request timeout already sent the 503; cancellation must not turn an
+        // in-flight registration into a permanent on-chain failure.
+        return;
+      }
+
       // Mark failed but do NOT touch `listed` — resource stays available for purchase
       await db
         .update(resources)
@@ -998,7 +1009,9 @@ router.post(
     // Take the price from the signed operation; reject a body that disagrees (#74).
     const onChainPrice = decodeSetPrice(signedXdr, price);
 
-    const result = await submitSignedTx(signedXdr, expected);
+    const result = await submitSignedTx(signedXdr, expected, {
+      signal: getRequestSignal(res),
+    });
 
     if (result.state === "failed") {
       throw new AppError("UPSTREAM_ERROR", "Transaction failed on-chain", {
@@ -1079,7 +1092,9 @@ router.post(
     // Take the new owner from the signed operation; reject a mismatch (#74).
     const onChainCreator = decodeNewCreator(signedXdr, newCreator);
 
-    const result = await submitSignedTx(signedXdr, expected);
+    const result = await submitSignedTx(signedXdr, expected, {
+      signal: getRequestSignal(res),
+    });
 
     if (result.state === "failed") {
       throw new AppError("UPSTREAM_ERROR", "Transaction failed on-chain", {
